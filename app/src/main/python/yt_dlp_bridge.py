@@ -58,6 +58,8 @@ _LOG_MAX = 1500
 _log_lock = threading.Lock()
 _log_lines = []     # list[str]
 _log_base = 0       # chỉ số tuyệt đối của phần tử đầu tiên trong _log_lines
+_log_t0 = time.time()
+_TS_KEYS = ('Extracting URL', 'Solving JS', 'Downloading item', 'Download completed', 'Merging formats', 'Finished downloading')
 
 
 def _log_add(level, msg):
@@ -74,8 +76,11 @@ def _log_add(level, msg):
             else:
                 full = prefix + line
             # bỏ dòng trùng liên tiếp (vd lỗi vừa vào logger vừa bị bắt ở except)
-            if _log_lines and _log_lines[-1] == full:
+            if _log_lines and _log_lines[-1].endswith(full):
                 continue
+            if any(k in full for k in _TS_KEYS):   # gắn mốc thời gian để biết bước nào chậm
+                t = int(time.time() - _log_t0)
+                full = f'[{t // 60}:{t % 60:02d}] {full}'
             _log_lines.append(full)
         extra = len(_log_lines) - _LOG_MAX
         if extra > 0:
@@ -84,7 +89,8 @@ def _log_add(level, msg):
 
 
 def _log_clear():
-    global _log_base
+    global _log_base, _log_t0
+    _log_t0 = time.time()
     with _log_lock:
         _log_base += len(_log_lines)
         _log_lines.clear()
@@ -254,17 +260,20 @@ def _prune_player_cache(cache_dir, keep=2):
 
 
 def _apply_cache_dir(opts, cookies_file=""):
-    """Ghim cache yt-dlp vào filesDir của app (cạnh cookies.txt) để kết quả giải challenge
-    theo player được giữ lại giữa các lần chạy, không phụ thuộc HOME/XDG của Android."""
+    """Ghim cache yt-dlp vào bộ nhớ app (cạnh cookies.txt) và bật cache player đã tiền xử lý.
+    Không phụ thuộc việc có cookies hay không."""
     try:
-        if cookies_file:
-            d = os.path.join(os.path.dirname(cookies_file), 'yt-dlp-cache')
-            os.makedirs(d, exist_ok=True)
-            opts['cachedir'] = d
-            _enable_player_cache()
-            _prune_player_cache(d)
-    except Exception:
-        pass
+        base = os.path.dirname(cookies_file) if cookies_file else (os.environ.get('HOME') or tempfile.gettempdir())
+        d = os.path.join(base, 'yt-dlp-cache')
+        os.makedirs(d, exist_ok=True)
+        opts['cachedir'] = d          # đúng tên tham số của yt-dlp (Cache._get_root_dir đọc params['cachedir'])
+        _enable_player_cache()
+        _prune_player_cache(d)
+        sec = os.path.join(d, 'challenge-solver')
+        n = [f for f in os.listdir(sec) if f.lower().startswith('player')] if os.path.isdir(sec) else []
+        _log_add('info', f'[cache] {d} | player đã tiền xử lý: {len(n)} file')
+    except Exception as e:
+        _log_add('warning', f'[cache] không bật được cache: {e}')
 
 
 def _apply_js_runtime(opts):
@@ -423,7 +432,16 @@ def download(url, options_json):
             if iphone:
                 # iPhone compatible: luôn mp4 (H.264 + AAC)
                 ydl_opts['merge_output_format'] = 'mp4'
-            elif vf in ('mp4', 'mkv', 'webm'):
+            elif vf == 'webm':
+                # Chọn webm: ưu tiên VP9/AV1 + Opus (remux thẳng, không re-encode). Nếu stream không
+                # tương thích webm (vd H.264 + AAC) thì yt-dlp tự merge ra mkv → bước convert dưới đây
+                # đổi hẳn sang webm. FFmpegVideoConvertor tự bỏ qua nếu file đã là webm.
+                ydl_opts['merge_output_format'] = 'webm'
+                ydl_opts['postprocessors'] = [{
+                    'key': 'FFmpegVideoConvertor',
+                    'preferedformat': 'webm',   # Lưu ý: API viết thiếu 'r', giữ nguyên
+                }]
+            elif vf in ('mp4', 'mkv'):
                 # Định dạng yt-dlp merge trực tiếp được
                 ydl_opts['merge_output_format'] = vf
             else:
@@ -444,7 +462,12 @@ def download(url, options_json):
             # Lần 1: android_vr (không cần JS/PO token; client này không hỗ trợ cookies
             # nên bỏ cookies ở lần này). Lần 2: mặc định của yt-dlp + cookies.
             # Có JS runtime → client mặc định đầy đủ format nhất, thử trước; android_vr làm dự phòng.
-            attempts = ['default', 'vr'] if _JS_RUNTIME_PATH else ['vr', 'default']
+            # Playlist: ưu tiên android_vr (không cần giải JS challenge) vì mỗi video phải giải lại
+            # ~1 phút trên QuickJS; lỗi/thiếu format thì mới quay về client mặc định.
+            if options.get('playlist', False):
+                attempts = ['vr', 'default']
+            else:
+                attempts = ['default', 'vr'] if _JS_RUNTIME_PATH else ['vr', 'default']
         else:
             attempts = ['default']
 
