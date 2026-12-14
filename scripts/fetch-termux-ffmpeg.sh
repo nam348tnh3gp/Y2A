@@ -6,7 +6,8 @@
 # Kết quả:
 #   app/src/main/jniLibs/arm64-v8a/libffmpeg.so, libffprobe.so  (exec được từ nativeLibraryDir)
 #   app/src/main/assets/ffmpeg/lib/*                            (toàn bộ .so phụ thuộc, theo đúng tên NEEDED)
-# Build FAIL nếu còn thư viện NEEDED nào chưa có.
+# Đệ quy: thiếu NEEDED nào → tự tìm gói Termux chứa nó, tải + giải nén + lặp lại tới khi đủ.
+# Build FAIL nếu cuối cùng vẫn còn thư viện NEEDED không tìm được.
 set -euo pipefail
 
 BASES=(
@@ -17,6 +18,7 @@ OUT_BIN="${OUT_BIN:-app/src/main/jniLibs/arm64-v8a}"
 OUT_LIB="${OUT_LIB:-app/src/main/assets/ffmpeg/lib}"
 WORK="$(mktemp -d)"
 mkdir -p "$OUT_BIN" "$OUT_LIB" "$WORK/debs" "$WORK/root"
+export WORK OUT_BIN OUT_LIB
 
 BASE=""
 for b in "${BASES[@]}"; do
@@ -24,58 +26,63 @@ for b in "${BASES[@]}"; do
 done
 [ -n "$BASE" ] || { echo "❌ Không tải được Packages index"; exit 1; }
 echo "📥 Repo: $BASE"
+export BASE_URLS="${BASES[*]}" BASE_OK="$BASE"
 
-# 1) Tính closure Depends của ffmpeg → danh sách file .deb
-python3 - "$WORK/Packages" > "$WORK/deb-list.txt" <<'PY'
-import sys
+python3 - "$WORK" "$OUT_BIN" "$OUT_LIB" <<'PY'
+import os, re, shutil, subprocess, sys, concurrent.futures as cf
+
+work, out_bin, out_lib = sys.argv[1:4]
+bases = [os.environ['BASE_OK']] + [b for b in os.environ['BASE_URLS'].split() if b != os.environ['BASE_OK']]
+root = os.path.join(work, 'root')
+pfx = os.path.join(root, 'data/data/com.termux/files/usr')
+libdir = os.path.join(pfx, 'lib')
+
+# ---- Packages index ----
 pk, cur = {}, {}
-for line in open(sys.argv[1], encoding='utf-8', errors='ignore'):
+for line in open(os.path.join(work, 'Packages'), encoding='utf-8', errors='ignore'):
     line = line.rstrip('\n')
     if not line:
-        if 'Package' in cur:
-            pk[cur['Package']] = cur
-        cur = {}
-        continue
+        if 'Package' in cur: pk[cur['Package']] = cur
+        cur = {}; continue
     if not line.startswith(' ') and ': ' in line:
-        k, _, v = line.partition(': ')
-        cur[k] = v
-seen, todo = {}, ['ffmpeg']
-while todo:
-    n = todo.pop()
-    if n in seen or n not in pk:
-        continue
-    seen[n] = pk[n]
-    for d in pk[n].get('Depends', '').split(','):
-        d = d.strip().split('|')[0].strip().split(' ')[0].split('(')[0].strip()
-        if d:
-            todo.append(d)
-for n, p in sorted(seen.items()):
-    print(p['Filename'])
-PY
-echo "📦 $(wc -l < "$WORK/deb-list.txt") gói trong closure"
+        k, _, v = line.partition(': '); cur[k] = v
 
-# 2) Tải song song + giải nén tất cả
-export WORK; export BASES_STR="${BASES[*]}"   # mảng không export được → dùng chuỗi
-fetch() {
-  f="$1"; out="$WORK/debs/$(basename "$f")"
-  for b in $BASES_STR; do
-    curl -fsSL --retry 3 -o "$out" "$b/$f" && return 0
-  done
-  echo "❌ Không tải được $f" >&2; return 1
-}
-export -f fetch
-xargs -P 8 -I{} bash -c 'fetch {}' < "$WORK/deb-list.txt"
-for d in "$WORK"/debs/*.deb; do dpkg-deb -x "$d" "$WORK/root"; done
+def deps(n):
+    out = []
+    for field in ('Depends', 'Pre-Depends'):
+        for d in pk[n].get(field, '').split(','):
+            d = d.strip().split('|')[0].strip().split(' ')[0].split('(')[0].strip()
+            if d: out.append(d)
+    return out
 
-PFX="$WORK/root/data/data/com.termux/files/usr"
-[ -f "$PFX/bin/ffmpeg" ] || { echo "❌ Không thấy ffmpeg binary"; exit 1; }
+installed = set()
+def install_closure(seeds):
+    """Tải + giải nén seeds và toàn bộ Depends (đệ quy)."""
+    todo, new = list(seeds), {}
+    while todo:
+        n = todo.pop()
+        if n in installed or n in new or n not in pk: continue
+        new[n] = pk[n]
+        todo += deps(n)
+    def fetch(item):
+        n, p = item
+        f = p['Filename']; out = os.path.join(work, 'debs', os.path.basename(f))
+        for b in bases:
+            if subprocess.run(['curl', '-fsSL', '--retry', '3', '-o', out, f'{b}/{f}']).returncode == 0:
+                return n, out
+        raise SystemExit(f'❌ Không tải được {f}')
+    with cf.ThreadPoolExecutor(8) as ex:
+        for n, deb in ex.map(fetch, new.items()):
+            subprocess.run(['dpkg-deb', '-x', deb, root], check=True)
+            installed.add(n)
+    return list(new)
 
-# 3) BFS theo NEEDED, chỉ copy thư viện thực sự cần
-python3 - "$PFX" "$OUT_BIN" "$OUT_LIB" <<'PY'
-import os, re, shutil, subprocess, sys
+# Gói "Essential" (libcurl...) thường không nằm trong Depends nhưng binary vẫn NEEDED
+install_closure(['ffmpeg', 'libcurl', 'libc++', 'libandroid-support', 'libbz2', 'liblzma', 'libnghttp3'])
+print(f'📦 {len(installed)} gói ban đầu')
 
-pfx, out_bin, out_lib = sys.argv[1:4]
-libdir = os.path.join(pfx, 'lib')
+if not os.path.isfile(os.path.join(pfx, 'bin/ffmpeg')):
+    raise SystemExit('❌ Không thấy ffmpeg binary')
 
 # Thư viện có sẵn trong Android (NDK public libs) → không cần đóng gói
 SYSTEM = {
@@ -90,38 +97,64 @@ def needed(path):
     out = subprocess.run(['readelf', '-d', path], capture_output=True, text=True, check=True).stdout
     return re.findall(r'\(NEEDED\)\s+Shared library: \[([^\]]+)\]', out)
 
-# copy binary
-shutil.copy(os.path.join(pfx, 'bin', 'ffmpeg'), os.path.join(out_bin, 'libffmpeg.so'))
+ALIAS = {'libcrypto': 'openssl', 'libssl': 'openssl', 'libc++_shared': 'libc++', 'libpng16': 'libpng',
+         'libglib-2.0': 'glib', 'libgobject-2.0': 'glib', 'libgio-2.0': 'glib', 'libgmodule-2.0': 'glib',
+         'libsqlite3': 'libsqlite', 'libxml2': 'libxml2', 'libvulkan': 'vulkan-loader-generic'}
+
+def find_pkgs(soname):
+    """libfoo.so / libfoo.so.1 / libfoo-1.2.so → gói Termux chứa nó (thử tên giữ nguyên số trước)."""
+    raw = re.split(r'\.so', soname)[0]
+    nodigit = re.sub(r'[-_.]?\d+(\.\d+)*$', '', raw) or raw
+    cands = []
+    for stem in (raw, nodigit):
+        base = stem[3:] if stem.startswith('lib') else stem
+        cands += [ALIAS.get(stem), stem, 'lib' + base, base,
+                  stem.replace('_', '-'), ('lib' + base).replace('_', '-'), base.replace('_', '-')]
+    for c in dict.fromkeys(c for c in cands if c):
+        if c in pk:
+            return [] if c in installed else [c]
+    return []
+
 roots = [os.path.join(pfx, 'bin', 'ffmpeg')]
 probe = os.path.join(pfx, 'bin', 'ffprobe')
-if os.path.exists(probe):
-    shutil.copy(probe, os.path.join(out_bin, 'libffprobe.so'))
-    roots.append(probe)
+if os.path.exists(probe): roots.append(probe)
 
-for f in os.listdir(out_lib):
-    os.remove(os.path.join(out_lib, f))
+# Vòng lặp: BFS NEEDED → thiếu thì tìm gói → tải → BFS lại, tới khi không còn gì mới
+for rnd in range(1, 11):
+    done, missing, queue = set(), set(), []
+    for r in roots: queue += needed(r)
+    while queue:
+        name = queue.pop()
+        if name in done or name in SYSTEM: continue
+        done.add(name)
+        src = os.path.join(libdir, name)
+        if not os.path.exists(src):
+            missing.add(name); continue
+        queue += needed(src)
+    if not missing: break
+    progressed = False
+    for m in sorted(missing):
+        pkgs = find_pkgs(m)
+        if pkgs:
+            print(f'🔎 vòng {rnd}: {m} → {", ".join(pkgs)}')
+            install_closure(pkgs); progressed = True
+        else:
+            print(f'⚠️  không tìm thấy gói cho {m}')
+    if not progressed: break
 
-queue, done, missing = [], set(), set()
-for r in roots:
-    queue += needed(r)
-while queue:
-    name = queue.pop()
-    if name in done or name in SYSTEM:
-        continue
-    done.add(name)
-    src = os.path.join(libdir, name)
-    if not os.path.exists(src):
-        missing.add(name)
-        continue
-    shutil.copy(os.path.realpath(src), os.path.join(out_lib, name))   # dereference symlink, giữ tên NEEDED
-    queue += needed(src)
-
+missing = {n for n in done if n not in SYSTEM and not os.path.exists(os.path.join(libdir, n))}
 if missing:
     print('❌ Thiếu thư viện:', ', '.join(sorted(missing)))
     sys.exit(1)
 
+# ---- Copy kết quả ----
+shutil.copy(roots[0], os.path.join(out_bin, 'libffmpeg.so'))
+if len(roots) > 1: shutil.copy(probe, os.path.join(out_bin, 'libffprobe.so'))
+for f in os.listdir(out_lib): os.remove(os.path.join(out_lib, f))
+for name in sorted(done - SYSTEM):
+    shutil.copy(os.path.realpath(os.path.join(libdir, name)), os.path.join(out_lib, name))   # dereference symlink, giữ tên NEEDED
 total = sum(os.path.getsize(os.path.join(out_lib, f)) for f in os.listdir(out_lib))
-print(f'✅ {len(done)} thư viện, {total/1e6:.1f} MB (chưa nén)')
+print(f'✅ {len(done - SYSTEM)} thư viện, {total/1e6:.1f} MB (chưa nén), {len(installed)} gói')
 PY
 
 chmod 755 "$OUT_BIN/libffmpeg.so" "$OUT_BIN/libffprobe.so" 2>/dev/null || true
