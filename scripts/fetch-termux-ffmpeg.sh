@@ -157,6 +157,19 @@ total = sum(os.path.getsize(os.path.join(out_lib, f)) for f in os.listdir(out_li
 print(f'✅ {len(done - SYSTEM)} thư viện, {total/1e6:.1f} MB (chưa nén), {len(installed)} gói')
 PY
 
+# Strip symbol (llvm-strip của NDK) để giảm dung lượng ~20-40%. Không có NDK thì bỏ qua.
+STRIP="$(ls -d "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/nonexistent}}"/ndk/*/toolchains/llvm/prebuilt/*/bin/llvm-strip 2>/dev/null | sort -V | tail -1 || true)"
+if [ -n "$STRIP" ] && [ -x "$STRIP" ]; then
+  echo "✂️  Strip bằng $STRIP"
+  du -sk "$OUT_LIB" "$OUT_BIN" | awk '{s+=$1} END {print "   trước: " s/1024 " MB"}'
+  for f in "$OUT_LIB"/* "$OUT_BIN"/libffmpeg.so "$OUT_BIN"/libffprobe.so; do
+    [ -f "$f" ] && "$STRIP" --strip-unneeded "$f" 2>/dev/null || true
+  done
+  du -sk "$OUT_LIB" "$OUT_BIN" | awk '{s+=$1} END {print "   sau:   " s/1024 " MB"}'
+else
+  echo "⚠️ Không thấy llvm-strip trong NDK → bỏ qua bước strip"
+fi
+
 chmod 755 "$OUT_BIN/libffmpeg.so" "$OUT_BIN/libffprobe.so" 2>/dev/null || true
 ls -la "$OUT_BIN" | head
 du -sh "$OUT_LIB"
