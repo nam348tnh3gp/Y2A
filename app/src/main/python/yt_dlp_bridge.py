@@ -231,6 +231,28 @@ def set_js_runtime(path="", _unused="{}"):
     return json.dumps({'ok': False, 'info': _JS_INFO})
 
 
+def _enable_player_cache():
+    """yt-dlp mặc định TẮT cache player đã tiền xử lý của EJS (_ENABLE_PREPROCESSED_PLAYER_CACHE=False)
+    nên mỗi lần giải challenge QuickJS phải parse lại cả base.js (~1 phút). Bật lên; vì yt-dlp
+    không tự xoay vòng cache nên ta tự giữ lại tối đa 2 player mới nhất."""
+    try:
+        from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
+        EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE = True
+    except Exception:
+        pass
+
+
+def _prune_player_cache(cache_dir, keep=2):
+    try:
+        d = os.path.join(cache_dir, 'challenge-solver')
+        files = [os.path.join(d, f) for f in os.listdir(d) if f.lower().startswith('player')]
+        files.sort(key=os.path.getmtime, reverse=True)
+        for f in files[keep:]:
+            os.remove(f)
+    except Exception:
+        pass
+
+
 def _apply_cache_dir(opts, cookies_file=""):
     """Ghim cache yt-dlp vào filesDir của app (cạnh cookies.txt) để kết quả giải challenge
     theo player được giữ lại giữa các lần chạy, không phụ thuộc HOME/XDG của Android."""
@@ -238,7 +260,9 @@ def _apply_cache_dir(opts, cookies_file=""):
         if cookies_file:
             d = os.path.join(os.path.dirname(cookies_file), 'yt-dlp-cache')
             os.makedirs(d, exist_ok=True)
-            opts['cache_dir'] = d
+            opts['cachedir'] = d
+            _enable_player_cache()
+            _prune_player_cache(d)
     except Exception:
         pass
 
