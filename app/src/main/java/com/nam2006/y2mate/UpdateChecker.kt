@@ -3,7 +3,10 @@ package com.nam2006.y2mate
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.content.ContentValues
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.CoroutineScope
@@ -132,6 +135,7 @@ object UpdateChecker {
             try {
                 val apk = downloadApk(app, apkUrl, versionCode)
                 verifyApk(app, apk)
+                saveToDownloads(app, apk)      // giữ 1 bản trong thư mục Download (lỗi ở đây không chặn cài đặt)
                 _status.value = Status.Idle
                 withContext(Dispatchers.Main) { openInstaller(app, apk) }
             } catch (e: Exception) {
@@ -193,6 +197,32 @@ object UpdateChecker {
         }
         if (!tmp.renameTo(out)) throw IllegalStateException("Không lưu được file APK")
         return out
+    }
+
+    /** Lưu bản sao APK vào thư mục Download công khai của máy (MediaStore, không cần quyền; minSdk 29). */
+    private fun saveToDownloads(context: Context, apk: File) {
+        try {
+            val resolver = context.contentResolver
+            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val name = apk.name
+            // Xoá bản cùng tên do chính app tạo trước đó để tránh thành "Y2A-v21 (1).apk"
+            resolver.delete(
+                collection,
+                "${MediaStore.MediaColumns.DISPLAY_NAME}=? AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?",
+                arrayOf(name, "${Environment.DIRECTORY_DOWNLOADS}%")
+            )
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, "application/vnd.android.package-archive")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(collection, values) ?: return
+            resolver.openOutputStream(uri)?.use { out -> apk.inputStream().use { it.copyTo(out) } }
+            values.clear()
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+        } catch (_: Exception) { }
     }
 
     /** Đảm bảo file tải về đúng là APK của app này và mới hơn bản đang chạy. */
