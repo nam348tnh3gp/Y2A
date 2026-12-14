@@ -1022,6 +1022,9 @@ private fun SettingsSheet(
     val scope = rememberCoroutineScope()
     val ctx = androidx.compose.ui.platform.LocalContext.current
     var updating by remember { mutableStateOf(false) }
+    // Kết quả hiện ngay trong sheet (snackbar nằm dưới sheet nên bị che)
+    var ytMsg by remember { mutableStateOf<String?>(null) }
+    var appMsg by remember { mutableStateOf<String?>(null) }
 
     ModalBottomSheet(
         onDismissRequest = onClose,
@@ -1033,6 +1036,7 @@ private fun SettingsSheet(
             Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .verticalScroll(androidx.compose.foundation.rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 16.dp),
         ) {
             Text("🍪 Cookies & yt-dlp", fontSize = 18.sp, fontWeight = FontWeight.Bold)
@@ -1091,6 +1095,7 @@ private fun SettingsSheet(
                     scope.launch {
                         val r = withContext(Dispatchers.IO) { Downloader.checkYtDlpUpdate() }
                         updating = false
+                        ytMsg = r
                         onSnackbar(r)
                     }
                 },
@@ -1111,6 +1116,10 @@ private fun SettingsSheet(
                 }
             }
 
+            ytMsg?.let {
+                Spacer(Modifier.height(6.dp))
+                Text(it, fontSize = 12.sp, color = Fg)
+            }
             Spacer(Modifier.height(6.dp))
             Text(
                 "ℹ️ yt-dlp được nhúng lúc build. Bản app mới sẽ có yt-dlp mới hơn.",
@@ -1128,18 +1137,18 @@ private fun SettingsSheet(
                         val info = UpdateChecker.check(ctx)
                         checkingApp = false
                         if (info == null) {
-                            onSnackbar("App đã là bản mới nhất")
+                            appMsg = "App đã là bản mới nhất"
                         } else if (info.apkUrl != null) {
                             when (UpdateChecker.downloadAndInstall(ctx, info.apkUrl, info.versionCode)) {
                                 UpdateChecker.Start.NEED_PERMISSION ->
-                                    onSnackbar("Hãy bật \"Cho phép từ nguồn này\" rồi bấm cập nhật lại")
+                                    appMsg = "Hãy bật \"Cho phép từ nguồn này\" rồi bấm cập nhật lại"
                                 UpdateChecker.Start.STARTED ->
-                                    onSnackbar("Có bản ${info.tag}. Đang tải, xong sẽ tự mở màn hình cài đặt…")
+                                    appMsg = "Có bản ${info.tag}. Đang tải, xong sẽ tự mở màn hình cài đặt…"
                                 UpdateChecker.Start.ALREADY_RUNNING ->
-                                    onSnackbar("Đang tải bản cập nhật rồi")
+                                    appMsg = "Đang tải bản cập nhật rồi"
                             }
                         } else {
-                            onSnackbar("Có bản ${info.tag} nhưng chưa có file APK trên Release")
+                            appMsg = "Có bản ${info.tag} nhưng chưa có file APK trên Release"
                         }
                     }
                 },
@@ -1159,6 +1168,10 @@ private fun SettingsSheet(
                 } else {
                     Text("🔄 Kiểm tra cập nhật App")
                 }
+            }
+            appMsg?.let {
+                Spacer(Modifier.height(4.dp))
+                Text(it, fontSize = 12.sp, color = Fg)
             }
             (upd as? UpdateChecker.Status.Failed)?.let {
                 Spacer(Modifier.height(4.dp))
