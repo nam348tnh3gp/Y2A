@@ -86,6 +86,7 @@ android {
             pickFirsts += listOf(
                 "**/libffmpeg.so",
                 "**/libffprobe.so",
+                "**/libqjs.so",
                 "**/libc++_shared.so"
             )
         }
@@ -105,6 +106,7 @@ android {
             version = "3.11"
             pip {
                 install("yt-dlp")
+                install("yt-dlp-ejs")   // bộ giải challenge YouTube (chạy bằng QuickJS)
                 install("certifi")
             }
         }

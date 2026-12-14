@@ -51,7 +51,15 @@ def _log_add(level, msg):
     prefix = {'warning': 'WARNING: ', 'error': 'ERROR: '}.get(level, '')
     with _log_lock:
         for line in msg.splitlines():
-            _log_lines.append(prefix + line)
+            # yt-dlp đã tự thêm "ERROR: "/"WARNING: " vào message → không thêm lần nữa
+            if prefix and line.startswith(prefix):
+                full = line
+            else:
+                full = prefix + line
+            # bỏ dòng trùng liên tiếp (vd lỗi vừa vào logger vừa bị bắt ở except)
+            if _log_lines and _log_lines[-1] == full:
+                continue
+            _log_lines.append(full)
         extra = len(_log_lines) - _LOG_MAX
         if extra > 0:
             del _log_lines[:extra]
@@ -173,6 +181,60 @@ def get_latest_version():
 # API cho Kotlin — lấy thông tin preview
 # ============================================================
 
+# ============================================================
+# JS runtime (QuickJS) — để yt-dlp + yt-dlp-ejs giải chữ ký / n-challenge YouTube
+# Kotlin gọi set_js_runtime() 1 lần lúc khởi động với đường dẫn libqjs.so
+# ============================================================
+_JS_RUNTIME_PATH = ""
+_JS_INFO = ""
+
+
+def set_js_runtime(path="", _unused="{}"):
+    global _JS_RUNTIME_PATH, _JS_INFO
+    _JS_RUNTIME_PATH = ""
+    _JS_INFO = ""
+    if not path or not os.path.exists(path):
+        _JS_INFO = "không có (YouTube có thể thiếu format)"
+        return json.dumps({'ok': False, 'info': _JS_INFO})
+    try:
+        probe = yt_dlp.YoutubeDL({
+            'js_runtimes': {'quickjs': {'path': path}},
+            'quiet': True,
+            'no_warnings': True,
+        })
+        rt = probe._js_runtimes.get('quickjs')
+        info = rt.info if rt else None
+        if info and info.supported:
+            _JS_RUNTIME_PATH = path
+            _JS_INFO = f'{info.name} {info.version}'
+            return json.dumps({'ok': True, 'info': _JS_INFO})
+        _JS_INFO = f'chạy được nhưng không được hỗ trợ ({info})' if info else 'không chạy được'
+    except Exception as e:
+        _JS_INFO = f'lỗi: {e}'
+    return json.dumps({'ok': False, 'info': _JS_INFO})
+
+
+def _apply_js_runtime(opts):
+    if _JS_RUNTIME_PATH:
+        opts['js_runtimes'] = {'quickjs': {'path': _JS_RUNTIME_PATH}}
+
+
+# ============================================================
+# YouTube: chọn player client
+# yt-dlp mới cần JS runtime + EJS để giải chữ ký/n-challenge cho client web.
+# Android/Chaquopy không có JS runtime → ưu tiên client KHÔNG cần JS & PO token
+# (android_vr), rồi mới fallback về mặc định của yt-dlp.
+# ============================================================
+def _is_youtube(url):
+    return 'youtube.com' in url or 'youtu.be' in url
+
+
+def _youtube_args(mode):
+    if mode == 'vr':
+        return {'youtube': {'player_client': ['android_vr']}}
+    return None   # mặc định của bản yt-dlp đang cài
+
+
 _info_cache = {}          # url -> (timestamp, json_str)
 _INFO_TTL = 600
 
@@ -181,18 +243,7 @@ def _empty_info():
     return json.dumps({'title': '', 'uploader': '', 'duration': 0, 'thumbnail': ''})
 
 
-def get_info(url, cookies_file=""):
-    """
-    Lấy thông tin preview. Nhanh hơn bản cũ nhờ:
-    - process=False: không resolve/sort format (không cần cho preview)
-    - bỏ qua manifest HLS/DASH, không retry
-    - cache theo URL để lần sau (và lúc bấm tải) khỏi gọi lại
-    """
-    now = time.time()
-    hit = _info_cache.get(url)
-    if hit and now - hit[0] < _INFO_TTL:
-        return hit[1]
-
+def _extract_info_once(url, cookies_file, mode):
     ydl_opts = {
         'logger': _YdlLogger(),
         'quiet': False,
@@ -205,35 +256,46 @@ def get_info(url, cookies_file=""):
     }
     if cookies_file and os.path.exists(cookies_file):
         ydl_opts['cookiefile'] = cookies_file
-    if 'youtube.com' in url or 'youtu.be' in url:
-        ydl_opts['extractor_args'] = {
-            'youtube': {
-                'player_client': ['android', 'ios', 'web_safari', 'tv_embedded', 'mweb', 'web'],
-                'player_skip': ['webpage', 'configs'],
-                'skip': ['hls', 'dash', 'translated_subs'],
-            }
-        }
+    _apply_js_runtime(ydl_opts)
+    if _is_youtube(url):
+        args = _youtube_args(mode)
+        if args:
+            ydl_opts['extractor_args'] = args
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=False, process=False)
+        if info and info.get('_type') == 'url' and info.get('url'):
+            info = ydl.extract_info(info['url'], download=False, process=False)
+    thumb = info.get('thumbnail') or ''
+    if not thumb and info.get('thumbnails'):
+        thumb = info['thumbnails'][-1].get('url', '')
+    return json.dumps({
+        'title': info.get('title', '') or '',
+        'uploader': info.get('uploader') or info.get('channel') or '',
+        'duration': info.get('duration', 0) or 0,
+        'thumbnail': thumb,
+    })
+
+
+def get_info(url, cookies_file=""):
+    """
+    Preview. YouTube: thử android_vr (1 request, không cần JS) rồi mới fallback mặc định.
+    Cache theo URL.
+    """
+    now = time.time()
+    hit = _info_cache.get(url)
+    if hit and now - hit[0] < _INFO_TTL:
+        return hit[1]
+
     _log_add('info', f'[fetch] {url}')
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False, process=False)
-            if info and info.get('_type') == 'url' and info.get('url'):
-                # URL redirect (vd link rút gọn) → resolve thêm 1 bước
-                info = ydl.extract_info(info['url'], download=False, process=False)
-            thumb = info.get('thumbnail') or ''
-            if not thumb and info.get('thumbnails'):
-                thumb = info['thumbnails'][-1].get('url', '')
-            result = json.dumps({
-                'title': info.get('title', '') or '',
-                'uploader': info.get('uploader') or info.get('channel') or '',
-                'duration': info.get('duration', 0) or 0,
-                'thumbnail': thumb,
-            })
+    modes = ['vr', 'default'] if _is_youtube(url) else ['default']
+    for mode in modes:
+        try:
+            result = _extract_info_once(url, cookies_file, mode)
             _info_cache[url] = (time.time(), result)
             return result
-    except Exception as e:
-        _log_add('error', f'[fetch] {e}')
-        return _empty_info()
+        except Exception as e:
+            _log_add('error', f'[fetch] {e}')
+    return _empty_info()
 
 
 # ============================================================
@@ -255,6 +317,7 @@ def download(url, options_json):
     _cancel_event.clear()
     _log_clear()
     _log_add('info', f'$ yt-dlp {url}')
+    _log_add('info', f'[js] runtime: {_JS_INFO or "chưa khởi tạo"}')
 
     try:
         ydl_opts = {
@@ -314,19 +377,40 @@ def download(url, options_json):
         ydl_opts['fragment_retries'] = 20
         ydl_opts['socket_timeout'] = 30
 
-        if 'youtube.com' in url or 'youtu.be' in url:
-            # Client ổn định, tránh lỗi "The page needs to be reloaded"
-            ydl_opts['extractor_args'] = {
-                'youtube': {
-                    'player_client': ['android', 'ios', 'web_safari', 'tv_embedded', 'mweb', 'web'],
-                    'player_skip': ['webpage'],
-                }
-            }
+        if _is_youtube(url):
             # Ưu tiên độ phân giải rồi bitrate rồi codec hiện đại
             ydl_opts['format_sort'] = ['res', 'br', 'vcodec']
+            # Lần 1: android_vr (không cần JS/PO token; client này không hỗ trợ cookies
+            # nên bỏ cookies ở lần này). Lần 2: mặc định của yt-dlp + cookies.
+            # Có JS runtime → client mặc định đầy đủ format nhất, thử trước; android_vr làm dự phòng.
+            attempts = ['default', 'vr'] if _JS_RUNTIME_PATH else ['vr', 'default']
+        else:
+            attempts = ['default']
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([url])
+        last_err = None
+        for i, mode in enumerate(attempts):
+            opts = dict(ydl_opts)
+            _apply_js_runtime(opts)
+            if _is_youtube(url):
+                args = _youtube_args(mode)
+                if args:
+                    opts['extractor_args'] = args
+                if mode == 'vr':
+                    opts.pop('cookiefile', None)
+            try:
+                if i > 0:
+                    _log_add('info', '[retry] thử lại với client khác…')
+                    current_progress.status = "idle"
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    ydl.download([url])
+                last_err = None
+                break
+            except Exception as e:
+                if _cancel_event.is_set():
+                    raise
+                last_err = e
+        if last_err is not None:
+            raise last_err
 
         # Trường hợp yt-dlp nuốt exception và không raise khi bị hủy
         if _cancel_event.is_set():

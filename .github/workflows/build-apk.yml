@@ -133,6 +133,13 @@ jobs:
           du -sh app/src/main/jniLibs/arm64-v8a/
           du -sh app/src/main/assets/ffmpeg/lib/ 2>/dev/null || true
 
+      # Build QuickJS (JS runtime cho yt-dlp giải challenge YouTube) → libqjs.so
+      - name: Build QuickJS runtime (arm64)
+        run: |
+          set -e
+          sudo apt-get install -y -qq ninja-build >/dev/null || true
+          bash scripts/build-quickjs.sh
+
       # Setup release keystore (ký chuẩn, cố định để cập nhật được)
       - name: Setup release keystore
         run: |

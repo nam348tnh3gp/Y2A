@@ -65,7 +65,10 @@ object Downloader {
                         async { prepareFfmpeg() },
                         async {
                             val py = Python.getInstance()
-                            py.getModule("yt_dlp_bridge")
+                            val module = py.getModule("yt_dlp_bridge")
+                            // JS runtime (QuickJS) để yt-dlp giải challenge YouTube
+                            val qjs = File(app.applicationInfo.nativeLibraryDir, "libqjs.so")
+                            module.callAttr("set_js_runtime", if (qjs.exists()) qjs.absolutePath else "")
                         }
                     )
                     jobs.awaitAll()
