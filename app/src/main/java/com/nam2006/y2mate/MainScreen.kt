@@ -28,6 +28,12 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -221,6 +227,7 @@ private fun MainContent(vm: MainViewModel) {
     val accent = MaterialTheme.colorScheme.primary
     val onAccent = MaterialTheme.colorScheme.onPrimary
     val dl by Downloader.state.collectAsStateWithLifecycle()
+    val logLines by Downloader.log.collectAsStateWithLifecycle()
     val ui by vm.ui.collectAsStateWithLifecycle()
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
@@ -351,6 +358,23 @@ private fun MainContent(vm: MainViewModel) {
                         is DlState.Failed -> ErrorPanel(s.message)
                         DlState.Idle -> {}
                     }
+                }
+            }
+
+            item(key = "output") {
+                AnimatedVisibility(
+                    visible = logLines.isNotEmpty(),
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                ) {
+                    OutputPanel(
+                        lines = logLines,
+                        onCopy = {
+                            clipboard.setText(AnnotatedString(logLines.joinToString("\n")))
+                            toast("Đã copy log")
+                        },
+                        onClear = { Downloader.clearLog() },
+                    )
                 }
             }
 
@@ -924,6 +948,65 @@ private fun ErrorPanel(message: String) {
 }
 
 // ============================================================
+// OUTPUT PANEL — log của yt-dlp
+// ============================================================
+@Composable
+private fun OutputPanel(lines: List<String>, onCopy: () -> Unit, onClear: () -> Unit) {
+    val scroll = rememberScrollState()
+    // Tự cuộn xuống dòng mới nhất mỗi khi có log mới
+    LaunchedEffect(lines.size) { scroll.scrollTo(scroll.maxValue) }
+
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xFF0B0E14))
+            .border(1.dp, Line, RoundedCornerShape(14.dp))
+            .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "Output",
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 13.sp,
+                color = Muted,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(onClick = onCopy) {
+                Icon(Icons.Default.ContentCopy, contentDescription = "Copy log", tint = Muted, modifier = Modifier.size(18.dp))
+            }
+            IconButton(onClick = onClear) {
+                Icon(Icons.Default.Clear, contentDescription = "Xoá log", tint = Muted, modifier = Modifier.size(18.dp))
+            }
+        }
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = 220.dp)
+                .padding(end = 8.dp)
+                .verticalScroll(scroll),
+        ) {
+            for (line in lines) {
+                val color = when {
+                    line.startsWith("ERROR") -> Err
+                    line.startsWith("WARNING") -> Warn
+                    line.startsWith("[download]") -> Ok
+                    line.startsWith("$ ") || line.startsWith("[fetch]") -> Fg
+                    else -> Muted
+                }
+                Text(
+                    line,
+                    color = color,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+        }
+    }
+}
+
+// ============================================================
 // SETTINGS SHEET (BottomSheet)
 // ============================================================
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1036,6 +1119,8 @@ private fun SettingsSheet(
 
             Spacer(Modifier.height(16.dp))
             var checkingApp by remember { mutableStateOf(false) }
+            val upd by UpdateChecker.status.collectAsStateWithLifecycle()
+            val busy = checkingApp || upd is UpdateChecker.Status.Downloading
             Button(
                 onClick = {
                     checkingApp = true
@@ -1045,27 +1130,43 @@ private fun SettingsSheet(
                         if (info == null) {
                             onSnackbar("App đã là bản mới nhất")
                         } else if (info.apkUrl != null) {
-                            onSnackbar("Có bản ${info.tag}. Đang tải...")
-                            UpdateChecker.downloadAndInstall(ctx, info.apkUrl, info.versionCode)
+                            when (UpdateChecker.downloadAndInstall(ctx, info.apkUrl, info.versionCode)) {
+                                UpdateChecker.Start.NEED_PERMISSION ->
+                                    onSnackbar("Hãy bật \"Cho phép từ nguồn này\" rồi bấm cập nhật lại")
+                                UpdateChecker.Start.STARTED ->
+                                    onSnackbar("Có bản ${info.tag}. Đang tải, xong sẽ tự mở màn hình cài đặt…")
+                                UpdateChecker.Start.ALREADY_RUNNING ->
+                                    onSnackbar("Đang tải bản cập nhật rồi")
+                            }
                         } else {
                             onSnackbar("Có bản ${info.tag} nhưng chưa có file APK trên Release")
                         }
                     }
                 },
-                enabled = !checkingApp,
+                enabled = !busy,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                if (checkingApp) {
+                if (busy) {
                     CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.width(8.dp))
-                    Text("Đang kiểm tra app...")
+                    Text(
+                        when (val u = upd) {
+                            is UpdateChecker.Status.Downloading ->
+                                if (u.percent >= 0) "Đang tải bản cập nhật… ${u.percent}%" else "Đang tải bản cập nhật…"
+                            else -> "Đang kiểm tra app..."
+                        }
+                    )
                 } else {
                     Text("🔄 Kiểm tra cập nhật App")
                 }
             }
+            (upd as? UpdateChecker.Status.Failed)?.let {
+                Spacer(Modifier.height(4.dp))
+                Text("⚠️ ${it.message}", fontSize = 11.sp, color = Err)
+            }
             Spacer(Modifier.height(4.dp))
             Text(
-                "Kiểm tra GitHub Release của repo Y2A. Nếu có bản mới sẽ tải và cài ngay.",
+                "Kiểm tra GitHub Release của repo Y2A. Có bản mới sẽ tự tải và mở màn hình cài đặt (bạn chỉ cần bấm Cài đặt).",
                 fontSize = 11.sp, color = Muted,
             )
 

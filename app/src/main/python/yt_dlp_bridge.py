@@ -3,6 +3,8 @@ import os
 import json
 import threading
 import urllib.request
+import re
+import time
 
 # ============================================================
 # Cancel flag — chia sẻ giữa các lần gọi từ Kotlin
@@ -29,6 +31,70 @@ class DownloadProgress:
 
 
 current_progress = DownloadProgress()
+
+
+# ============================================================
+# Log buffer — gom toàn bộ output của yt-dlp để Kotlin hiển thị
+# ============================================================
+_ANSI = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+_LOG_MAX = 1500
+_log_lock = threading.Lock()
+_log_lines = []     # list[str]
+_log_base = 0       # chỉ số tuyệt đối của phần tử đầu tiên trong _log_lines
+
+
+def _log_add(level, msg):
+    global _log_base
+    msg = _ANSI.sub('', str(msg)).rstrip()
+    if not msg:
+        return
+    prefix = {'warning': 'WARNING: ', 'error': 'ERROR: '}.get(level, '')
+    with _log_lock:
+        for line in msg.splitlines():
+            _log_lines.append(prefix + line)
+        extra = len(_log_lines) - _LOG_MAX
+        if extra > 0:
+            del _log_lines[:extra]
+            _log_base += extra
+
+
+def _log_clear():
+    global _log_base
+    with _log_lock:
+        _log_base += len(_log_lines)
+        _log_lines.clear()
+
+
+class _YdlLogger:
+    def debug(self, msg):
+        # yt-dlp gửi cả thông báo thường (info) vào debug()
+        _log_add('debug', msg)
+
+    def info(self, msg):
+        _log_add('info', msg)
+
+    def warning(self, msg):
+        _log_add('warning', msg)
+
+    def error(self, msg):
+        _log_add('error', msg)
+
+
+def get_log(since="0"):
+    """
+    Kotlin gọi định kỳ. since = chỉ số tuyệt đối dòng đã nhận.
+    Trả JSON: {'next': int, 'lines': [str]}
+    """
+    try:
+        since = int(since)
+    except Exception:
+        since = 0
+    with _log_lock:
+        start = max(since, _log_base)
+        offset = start - _log_base
+        lines = _log_lines[offset:]
+        nxt = _log_base + len(_log_lines)
+    return json.dumps({'next': nxt, 'lines': lines})
 
 
 # ============================================================
@@ -107,14 +173,35 @@ def get_latest_version():
 # API cho Kotlin — lấy thông tin preview
 # ============================================================
 
+_info_cache = {}          # url -> (timestamp, json_str)
+_INFO_TTL = 600
+
+
+def _empty_info():
+    return json.dumps({'title': '', 'uploader': '', 'duration': 0, 'thumbnail': ''})
+
+
 def get_info(url, cookies_file=""):
+    """
+    Lấy thông tin preview. Nhanh hơn bản cũ nhờ:
+    - process=False: không resolve/sort format (không cần cho preview)
+    - bỏ qua manifest HLS/DASH, không retry
+    - cache theo URL để lần sau (và lúc bấm tải) khỏi gọi lại
+    """
+    now = time.time()
+    hit = _info_cache.get(url)
+    if hit and now - hit[0] < _INFO_TTL:
+        return hit[1]
+
     ydl_opts = {
-        'quiet': True,
-        'no_warnings': True,
+        'logger': _YdlLogger(),
+        'quiet': False,
+        'no_warnings': False,
         'noplaylist': True,
         'skip_download': True,
-        'socket_timeout': 20,
-        'retries': 2,
+        'socket_timeout': 10,
+        'retries': 0,
+        'extractor_retries': 0,
     }
     if cookies_file and os.path.exists(cookies_file):
         ydl_opts['cookiefile'] = cookies_file
@@ -122,20 +209,31 @@ def get_info(url, cookies_file=""):
         ydl_opts['extractor_args'] = {
             'youtube': {
                 'player_client': ['android', 'ios', 'web_safari', 'tv_embedded', 'mweb', 'web'],
-                'player_skip': ['webpage'],
+                'player_skip': ['webpage', 'configs'],
+                'skip': ['hls', 'dash', 'translated_subs'],
             }
         }
+    _log_add('info', f'[fetch] {url}')
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            return json.dumps({
-                'title': info.get('title', ''),
-                'uploader': info.get('uploader', ''),
+            info = ydl.extract_info(url, download=False, process=False)
+            if info and info.get('_type') == 'url' and info.get('url'):
+                # URL redirect (vd link rút gọn) → resolve thêm 1 bước
+                info = ydl.extract_info(info['url'], download=False, process=False)
+            thumb = info.get('thumbnail') or ''
+            if not thumb and info.get('thumbnails'):
+                thumb = info['thumbnails'][-1].get('url', '')
+            result = json.dumps({
+                'title': info.get('title', '') or '',
+                'uploader': info.get('uploader') or info.get('channel') or '',
                 'duration': info.get('duration', 0) or 0,
-                'thumbnail': info.get('thumbnail') or '',
+                'thumbnail': thumb,
             })
-    except Exception:
-        return json.dumps({'title': '', 'uploader': '', 'duration': 0, 'thumbnail': ''})
+            _info_cache[url] = (time.time(), result)
+            return result
+    except Exception as e:
+        _log_add('error', f'[fetch] {e}')
+        return _empty_info()
 
 
 # ============================================================
@@ -155,12 +253,15 @@ def download(url, options_json):
     global current_progress
     current_progress = DownloadProgress()
     _cancel_event.clear()
+    _log_clear()
+    _log_add('info', f'$ yt-dlp {url}')
 
     try:
         ydl_opts = {
             'progress_hooks': [progress_hook],
-            'quiet': True,
-            'no_warnings': True,
+            'logger': _YdlLogger(),
+            'quiet': False,        # cần False để yt-dlp đẩy message vào logger
+            'no_warnings': False,
             'noprogress': True,
             'format': options.get('format', 'best'),
             'outtmpl': os.path.join(
@@ -246,6 +347,7 @@ def download(url, options_json):
                 'error': 'cancelled',
                 'cancelled': True,
             })
+        _log_add('error', str(e))
         current_progress.error = str(e)
         current_progress.status = "error"
         return json.dumps({'success': False, 'error': str(e)})

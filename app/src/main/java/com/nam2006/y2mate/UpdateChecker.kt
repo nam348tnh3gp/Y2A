@@ -1,13 +1,17 @@
 package com.nam2006.y2mate
 
-import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
+import android.provider.Settings
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -95,46 +99,121 @@ object UpdateChecker {
         null
     }
 
-    fun downloadAndInstall(context: Context, apkUrl: String, versionCode: Int) {
-        val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-        val req = DownloadManager.Request(Uri.parse(apkUrl))
-            .setTitle("Mini-Y2mate Pro v$versionCode")
-            .setDescription("Đang tải bản cập nhật...")
-            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "Y2A-v$versionCode.apk")
-            .setMimeType("application/vnd.android.package-archive")
-        val id = dm.enqueue(req)
+    // ------------------------------------------------------------
+    // Tải APK + tự mở trình cài đặt
+    // ------------------------------------------------------------
+    sealed interface Status {
+        data object Idle : Status
+        data class Downloading(val percent: Int) : Status   // -1 = chưa biết tổng dung lượng
+        data class Failed(val message: String) : Status
+    }
 
-        // Lắng nghe hoàn tất để mở installer
-        Thread {
-            var done = false
-            while (!done) {
-                Thread.sleep(1500)
-                val q = DownloadManager.Query().setFilterById(id)
-                dm.query(q)?.use { c ->
-                    if (c.moveToFirst()) {
-                        val status = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
-                        if (status == DownloadManager.STATUS_SUCCESSFUL) {
-                            val local = c.getString(c.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI))
-                            done = true
-                            openInstaller(context, local)
-                        } else if (status == DownloadManager.STATUS_FAILED) {
-                            done = true
+    enum class Start { STARTED, NEED_PERMISSION, ALREADY_RUNNING }
+
+    private val _status = MutableStateFlow<Status>(Status.Idle)
+    val status: StateFlow<Status> = _status
+
+    // Scope riêng của app: đóng bottom sheet cũng không làm dừng việc tải
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    fun downloadAndInstall(context: Context, apkUrl: String, versionCode: Int): Start {
+        val app = context.applicationContext
+        if (_status.value is Status.Downloading) return Start.ALREADY_RUNNING
+
+        // Android 8+: phải cấp quyền "Cài ứng dụng không rõ nguồn gốc" cho app này,
+        // nếu không installer sẽ không mở (trước đây lỗi bị nuốt im lặng nên chỉ thấy tải xong).
+        if (!canInstall(app)) {
+            openInstallPermissionSettings(app)
+            return Start.NEED_PERMISSION
+        }
+
+        _status.value = Status.Downloading(-1)
+        scope.launch {
+            try {
+                val apk = downloadApk(app, apkUrl, versionCode)
+                verifyApk(app, apk)
+                _status.value = Status.Idle
+                withContext(Dispatchers.Main) { openInstaller(app, apk) }
+            } catch (e: Exception) {
+                _status.value = Status.Failed(e.message ?: e.toString())
+            }
+        }
+        return Start.STARTED
+    }
+
+    private fun canInstall(context: Context): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+            context.packageManager.canRequestPackageInstalls()
+
+    private fun openInstallPermissionSettings(context: Context) {
+        try {
+            val i = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}")
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(i)
+        } catch (_: Exception) { }
+    }
+
+    private fun downloadApk(context: Context, apkUrl: String, versionCode: Int): File {
+        val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+        dir.listFiles()?.forEach { it.delete() }          // dọn APK cũ
+        val out = File(dir, "Y2A-v$versionCode.apk")
+        val tmp = File(dir, "Y2A-v$versionCode.apk.part")
+
+        val conn = URL(apkUrl).openConnection() as HttpURLConnection
+        conn.instanceFollowRedirects = true               // GitHub redirect sang objects.githubusercontent.com
+        conn.connectTimeout = 15000
+        conn.readTimeout = 30000
+        conn.setRequestProperty("User-Agent", "Y2A-UpdateChecker")
+        try {
+            if (conn.responseCode != 200) throw IllegalStateException("Tải APK lỗi HTTP ${conn.responseCode}")
+            val total = conn.contentLengthLong
+            var done = 0L
+            var lastPct = -2
+            conn.inputStream.use { input ->
+                tmp.outputStream().use { output ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        output.write(buf, 0, n)
+                        done += n
+                        val pct = if (total > 0) (done * 100 / total).toInt() else -1
+                        if (pct != lastPct) {
+                            lastPct = pct
+                            _status.value = Status.Downloading(pct)
                         }
                     }
                 }
             }
-        }.start()
+            if (total > 0 && done != total) throw IllegalStateException("File APK tải về bị thiếu dữ liệu")
+        } finally {
+            conn.disconnect()
+        }
+        if (!tmp.renameTo(out)) throw IllegalStateException("Không lưu được file APK")
+        return out
     }
 
-    private fun openInstaller(context: Context, localUri: String?) {
+    /** Đảm bảo file tải về đúng là APK của app này và mới hơn bản đang chạy. */
+    private fun verifyApk(context: Context, apk: File) {
+        val info = context.packageManager.getPackageArchiveInfo(apk.absolutePath, 0)
+            ?: throw IllegalStateException("File tải về không phải APK hợp lệ")
+        if (info.packageName != context.packageName) {
+            throw IllegalStateException("APK không thuộc app này (${info.packageName})")
+        }
+    }
+
+    private fun openInstaller(context: Context, apk: File) {
         try {
-            val uri = Uri.parse(localUri ?: return)
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apk)
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "application/vnd.android.package-archive")
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             context.startActivity(intent)
-        } catch (_: Exception) { }
+        } catch (e: Exception) {
+            _status.value = Status.Failed("Không mở được trình cài đặt: ${e.message}")
+        }
     }
 }

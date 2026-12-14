@@ -20,19 +20,28 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import kotlin.math.abs
 
 object Downloader {
     private const val PROCESS_ID = "y2m-current"
     private val SAFE = setOf("mp4", "mkv", "webm")
     private val LOSSLESS = setOf("flac", "wav", "alac")
-    private const val POLL_INTERVAL_MS = 1000L
+    private const val POLL_INTERVAL_MS = 500L
     private const val PROGRESS_DELTA = 0.005f  // 0.5%
 
     private lateinit var app: Application
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile private var cancelled = false
+    @Volatile private var pollActive = false
+
+    // Log của yt-dlp, hiển thị ở ô Output
+    val log = MutableStateFlow<List<String>>(emptyList())
+    private var logCursor = 0L
+    private const val LOG_UI_MAX = 600
 
     val state = MutableStateFlow<DlState>(DlState.Idle)
     val ready = MutableStateFlow(false)
@@ -129,6 +138,7 @@ object Downloader {
     fun start(url: String, o: Options) {
         if (state.value is DlState.Running) return
         cancelled = false
+        log.value = emptyList()
         state.value = DlState.Running("⏳ Đang chuẩn bị…", 0f, "", -1L)
         ContextCompat.startForegroundService(app, Intent(app, DownloadService::class.java))
         scope.launch {
@@ -147,6 +157,12 @@ object Downloader {
     fun cancel() {
         cancelled = true
         state.value = DlState.Idle
+        // Báo cho yt-dlp dừng thật sự (progress_hook sẽ raise ở lần gọi kế tiếp)
+        scope.launch {
+            try {
+                Python.getInstance().getModule("yt_dlp_bridge").callAttr("cancel_download", "{}")
+            } catch (_: Throwable) { }
+        }
     }
 
     fun reset() {
@@ -161,6 +177,37 @@ object Downloader {
         }
     }
 
+    /**
+     * Preview nhanh qua oEmbed (YouTube / TikTok) — không cần đợi Python/yt-dlp khởi động.
+     * Thường trả về trong ~0.2-0.5s. Không có duration (sẽ được bổ sung bởi fetchInfo).
+     * Trả null nếu nền tảng không hỗ trợ hoặc lỗi.
+     */
+    fun fetchQuick(url: String): PreviewInfo? {
+        val endpoint = when {
+            "youtube.com" in url || "youtu.be" in url -> "https://www.youtube.com/oembed?format=json&url="
+            "tiktok.com" in url -> "https://www.tiktok.com/oembed?url="
+            else -> return null
+        }
+        return try {
+            val conn = URL(endpoint + URLEncoder.encode(url, "UTF-8")).openConnection() as HttpURLConnection
+            conn.connectTimeout = 5000
+            conn.readTimeout = 5000
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+            if (conn.responseCode != 200) return null
+            val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+            val title = json.optString("title", "")
+            if (title.isBlank()) return null
+            PreviewInfo(
+                title = title,
+                uploader = json.optString("author_name", ""),
+                duration = 0,
+                thumbnail = json.optString("thumbnail_url", "").ifEmpty { null },
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun fetchInfo(url: String): PreviewInfo {
         var waited = 0
         while (!ready.value) {
@@ -172,7 +219,11 @@ object Downloader {
         val module = py.getModule("yt_dlp_bridge")
         val cookiesFile = if (CookieStore.has(app)) CookieStore.file(app).absolutePath else ""
 
-        val jsonStr = module.callAttr("get_info", url, cookiesFile).toString()
+        val jsonStr = try {
+            module.callAttr("get_info", url, cookiesFile).toString()
+        } finally {
+            drainLog(module)
+        }
         val json = JSONObject(jsonStr)
         return PreviewInfo(
             title = json.optString("title", "(không có tiêu đề)"),
@@ -180,6 +231,26 @@ object Downloader {
             duration = json.optInt("duration", 0),
             thumbnail = json.optString("thumbnail", "").ifEmpty { null },
         )
+    }
+
+    /** Lấy dòng log mới từ Python và đẩy lên UI. */
+    private fun drainLog(module: com.chaquo.python.PyObject) {
+        try {
+            val json = JSONObject(module.callAttr("get_log", logCursor.toString()).toString())
+            logCursor = json.optLong("next", logCursor)
+            val arr = json.optJSONArray("lines") ?: return
+            if (arr.length() == 0) return
+            val add = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) add.add(arr.getString(i))
+            log.update { old ->
+                val merged = old + add
+                if (merged.size > LOG_UI_MAX) merged.subList(merged.size - LOG_UI_MAX, merged.size).toList() else merged
+            }
+        } catch (_: Throwable) { }
+    }
+
+    fun clearLog() {
+        log.value = emptyList()
     }
 
     fun checkYtDlpUpdate(): String {
@@ -264,6 +335,7 @@ object Downloader {
             }.toString()
 
             // Chạy download + poll progress song song
+            pollActive = true
             val downloadDeferred = scope.async(Dispatchers.IO) {
                 module.callAttr("download", url, optionsJson).toString()
             }
@@ -271,9 +343,13 @@ object Downloader {
                 pollProgress(module)
             }
 
-            val resultJson = downloadDeferred.await()
-            cancelled = true  // dừng poll
+            val resultJson = try {
+                downloadDeferred.await()
+            } finally {
+                pollActive = false  // dừng poll (không đụng tới cờ `cancelled`)
+            }
             pollDeferred.await()
+            drainLog(module)  // lấy nốt những dòng log cuối
 
             val result = JSONObject(resultJson)
             val success = result.optBoolean("success", false)
@@ -299,42 +375,39 @@ object Downloader {
     }
 
     /**
-     * Poll progress mỗi 1s, chỉ update UI khi delta >= 0.5%.
+     * Poll mỗi 500ms: kéo log yt-dlp lên UI, và cập nhật progress khi delta >= 0.5%.
      * Tránh recomposition không cần thiết do state thay đổi li ti.
      */
     private suspend fun pollProgress(module: com.chaquo.python.PyObject) {
         var lastPct = -1f
         var lastLabel = ""
-        while (!cancelled) {
+        while (pollActive) {
+            drainLog(module)
             try {
-                val progressJson = module.callAttr("get_progress", "{}").toString()
-                val json = JSONObject(progressJson)
+                val json = JSONObject(module.callAttr("get_progress", "{}").toString())
                 val pct = json.optDouble("percent", 0.0).toFloat() / 100f
                 val speed = json.optString("speed", "").trim()
                 val eta = json.optLong("eta", -1L)
                 val status = json.optString("status", "idle")
 
-                if (status == "idle") break
+                // "idle" = yt-dlp đang extract thông tin, chưa tải → cứ tiếp tục poll
                 if (status == "error") break
-
-                if (abs(pct - lastPct) < PROGRESS_DELTA && lastPct >= 0) {
-                    delay(POLL_INTERVAL_MS)
-                    continue
-                }
-
-                val label = when {
-                    pct >= 1f || status == "finished" -> "⚙️ Đang xử lý…"
-                    else -> "⬇️ Đang tải…"
-                }
-
-                if (label != lastLabel || abs(pct - lastPct) >= PROGRESS_DELTA) {
-                    state.update { s ->
-                        if (s is DlState.Running) {
-                            DlState.Running(label, pct.coerceIn(0f, 1f), speed, eta)
-                        } else s
+                if (status != "idle" &&
+                    (lastPct < 0f || abs(pct - lastPct) >= PROGRESS_DELTA || status == "finished")
+                ) {
+                    val label = when {
+                        pct >= 1f || status == "finished" -> "⚙️ Đang xử lý…"
+                        else -> "⬇️ Đang tải…"
                     }
-                    lastPct = pct
-                    lastLabel = label
+                    if (label != lastLabel || abs(pct - lastPct) >= PROGRESS_DELTA) {
+                        state.update { s ->
+                            if (s is DlState.Running) {
+                                DlState.Running(label, pct.coerceIn(0f, 1f), speed, eta)
+                            } else s
+                        }
+                        lastPct = pct
+                        lastLabel = label
+                    }
                 }
             } catch (_: Throwable) {
                 break

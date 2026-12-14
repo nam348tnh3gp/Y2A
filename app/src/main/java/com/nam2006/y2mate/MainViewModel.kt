@@ -97,16 +97,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             previewLoading = false
             return
         }
+        preview = null
         previewLoading = true
         previewJob = viewModelScope.launch {
-            delay(700)
+            delay(300)
             try {
+                // Giai đoạn 1: oEmbed (rất nhanh) → hiện title + thumbnail ngay
+                val quick = withContext(Dispatchers.IO) { Downloader.fetchQuick(u) }
+                if (quick != null && url.trim() == u) preview = quick
+
+                // Giai đoạn 2: yt-dlp (chậm hơn) → bổ sung duration / dữ liệu đầy đủ
                 val info = withContext(Dispatchers.IO) { Downloader.fetchInfo(u) }
-                if (url.trim() == u) preview = info
+                if (url.trim() == u) {
+                    preview = if (info.title.isBlank() || info.title == "(không có tiêu đề)") {
+                        quick ?: info
+                    } else {
+                        info.copy(
+                            uploader = info.uploader.ifBlank { quick?.uploader.orEmpty() },
+                            thumbnail = info.thumbnail ?: quick?.thumbnail,
+                        )
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (url.trim() == u) preview = null
+                // yt-dlp lỗi: nếu đã có preview từ oEmbed thì giữ nguyên, không xoá
             } finally {
                 if (url.trim() == u) previewLoading = false
             }
