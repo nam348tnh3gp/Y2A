@@ -336,6 +336,12 @@ def download(url, options_json):
         ffmpeg_path = options.get('ffmpeg_path')
         if ffmpeg_path:
             ydl_opts['ffmpeg_location'] = ffmpeg_path
+            # Binary ffmpeg (Termux) cần tìm thư viện phụ thuộc → child process kế thừa LD_LIBRARY_PATH
+            lib_dir = options.get('ffmpeg_lib_dir')
+            if lib_dir:
+                cur = os.environ.get('LD_LIBRARY_PATH', '')
+                if lib_dir not in cur.split(':'):
+                    os.environ['LD_LIBRARY_PATH'] = lib_dir + (':' + cur if cur else '')
 
         cookies_file = options.get('cookies_file')
         if cookies_file and os.path.exists(cookies_file):
@@ -387,6 +393,7 @@ def download(url, options_json):
         else:
             attempts = ['default']
 
+        first_err = None
         last_err = None
         for i, mode in enumerate(attempts):
             opts = dict(ydl_opts)
@@ -409,8 +416,14 @@ def download(url, options_json):
                 if _cancel_event.is_set():
                     raise
                 last_err = e
+                if first_err is None:
+                    first_err = e
+                # Lỗi không liên quan tới client (thiếu ffmpeg…) thì đổi client cũng vô ích
+                if 'ffmpeg' in str(e).lower():
+                    break
         if last_err is not None:
-            raise last_err
+            # Báo lỗi của lần thử đầu (client chính) — thường rõ nguyên nhân hơn lần dự phòng
+            raise first_err or last_err
 
         # Trường hợp yt-dlp nuốt exception và không raise khi bị hủy
         if _cancel_event.is_set():

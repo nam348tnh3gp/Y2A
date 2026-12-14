@@ -81,67 +81,80 @@ object Downloader {
         }
     }
 
-    private fun prepareFfmpeg() {
-        val nativeLibDir = app.applicationInfo.nativeLibraryDir
-        val ffmpegInLib = File(nativeLibDir, "libffmpeg.so")
+    // ------------------------------------------------------------
+    // FFmpeg: binary nằm trong nativeLibraryDir (libffmpeg.so — được phép exec),
+    // các thư viện phụ thuộc giải nén từ assets ra filesDir/ffmpeg/lib và nạp qua LD_LIBRARY_PATH.
+    // ------------------------------------------------------------
+    @Volatile private var ffmpegOk = false
+    @Volatile private var ffmpegStatus = "chưa khởi tạo"
 
-        if (!ffmpegInLib.exists()) {
-            extractFfmpegFromAssets()
+    private fun ffmpegBin() = File(app.applicationInfo.nativeLibraryDir, "libffmpeg.so")
+    private fun ffmpegLibDir() = File(app.filesDir, "ffmpeg/lib")
+
+    private fun prepareFfmpeg() {
+        // Dọn bản copy kiểu cũ (filesDir/ffmpeg/ffmpeg) — không exec được trên Android 10+
+        File(app.filesDir, "ffmpeg/ffmpeg").delete()
+
+        val bin = ffmpegBin()
+        if (!bin.exists()) {
+            ffmpegStatus = "không tìm thấy libffmpeg.so trong APK"
             return
         }
-
-        val destDir = File(app.filesDir, "ffmpeg")
-        destDir.mkdirs()
-        val destFfmpeg = File(destDir, "ffmpeg")
-
-        if (!destFfmpeg.exists()) {
-            ffmpegInLib.copyTo(destFfmpeg, overwrite = true)
-        }
-
-        nativeChmod(destFfmpeg.absolutePath)
-        extractLibsFromAssets(destDir)
-    }
-
-    private fun extractFfmpegFromAssets() {
-        val destDir = File(app.filesDir, "ffmpeg")
-        destDir.mkdirs()
-        val destFfmpeg = File(destDir, "ffmpeg")
         try {
-            app.assets.open("ffmpeg/ffmpeg").use { input ->
-                FileOutputStream(destFfmpeg).use { output -> input.copyTo(output) }
-            }
-            nativeChmod(destFfmpeg.absolutePath)
-            extractLibsFromAssets(destDir)
+            extractFfmpegLibs()
         } catch (e: Exception) {
-            initError.value = "Không extract được FFmpeg: ${e.message}"
+            ffmpegStatus = "không giải nén được thư viện: ${e.message}"
+            return
+        }
+        ffmpegStatus = selfTestFfmpeg(bin)
+    }
+
+    private fun extractFfmpegLibs() {
+        val dest = ffmpegLibDir().apply { mkdirs() }
+        val stamp = File(dest.parentFile, "libs.stamp")
+        val version = try {
+            app.packageManager.getPackageInfo(app.packageName, 0).longVersionCode.toString()
+        } catch (_: Exception) { "0" }
+        if (stamp.exists() && stamp.readText() == version && !dest.list().isNullOrEmpty()) return
+
+        dest.listFiles()?.forEach { it.delete() }
+        for (name in app.assets.list("ffmpeg/lib") ?: emptyArray()) {
+            app.assets.open("ffmpeg/lib/$name").use { input ->
+                FileOutputStream(File(dest, name)).use { output -> input.copyTo(output) }
+            }
+        }
+        stamp.writeText(version)
+    }
+
+    /** Chạy `ffmpeg -version` thật sự; nếu lỗi (thiếu thư viện, bị chặn exec…) trả về nguyên văn lỗi để hiện ở Output. */
+    private fun selfTestFfmpeg(bin: File): String {
+        return try {
+            val pb = ProcessBuilder(bin.absolutePath, "-version").redirectErrorStream(true)
+            pb.environment()["LD_LIBRARY_PATH"] = ffmpegLibDir().absolutePath
+            val p = pb.start()
+            if (!p.waitFor(15, java.util.concurrent.TimeUnit.SECONDS)) {
+                p.destroyForcibly()
+                return "quá thời gian khi chạy thử"
+            }
+            val out = p.inputStream.bufferedReader().use { it.readText() }
+            val first = out.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty()
+            if (p.exitValue() == 0 && first.startsWith("ffmpeg")) {
+                ffmpegOk = true
+                first.take(70)
+            } else {
+                "chạy thử lỗi (code ${p.exitValue()}): ${out.trim().take(300)}"
+            }
+        } catch (e: Exception) {
+            "không chạy được: ${e.message}"
         }
     }
 
-    private fun extractLibsFromAssets(destDir: File) {
-        try {
-            val libFiles = app.assets.list("ffmpeg/lib") ?: return
-            for (libName in libFiles) {
-                val destLib = File(destDir, libName)
-                if (!destLib.exists()) {
-                    app.assets.open("ffmpeg/lib/$libName").use { input ->
-                        FileOutputStream(destLib).use { output -> input.copyTo(output) }
-                    }
-                }
-            }
-        } catch (_: Exception) {}
-    }
-
-    fun getFfmpegPath(): String? {
-        val destFfmpeg = File(app.filesDir, "ffmpeg/ffmpeg")
-        return if (destFfmpeg.exists() && nativeCanExecute(destFfmpeg.absolutePath)) {
-            destFfmpeg.absolutePath
-        } else null
-    }
+    fun getFfmpegPath(): String? = if (ffmpegOk) ffmpegBin().absolutePath else null
 
     fun start(url: String, o: Options) {
         if (state.value is DlState.Running) return
         cancelled = false
-        log.value = emptyList()
+        log.value = listOf("[ffmpeg] $ffmpegStatus")
         state.value = DlState.Running("⏳ Đang chuẩn bị…", 0f, "", -1L)
         ContextCompat.startForegroundService(app, Intent(app, DownloadService::class.java))
         scope.launch {
@@ -331,7 +344,10 @@ object Downloader {
                 put("audio_bitrate", o.audioBitrate.toString())
                 put("video_format", o.videoFormat)
                 put("iphone", o.iphone)
-                getFfmpegPath()?.let { put("ffmpeg_path", it) }
+                getFfmpegPath()?.let {
+                    put("ffmpeg_path", it)
+                    put("ffmpeg_lib_dir", ffmpegLibDir().absolutePath)
+                }
                 if (CookieStore.has(app)) {
                     put("cookies_file", CookieStore.file(app).absolutePath)
                 }
