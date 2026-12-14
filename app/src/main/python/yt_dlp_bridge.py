@@ -214,6 +214,18 @@ def set_js_runtime(path="", _unused="{}"):
     return json.dumps({'ok': False, 'info': _JS_INFO})
 
 
+def _apply_cache_dir(opts, cookies_file=""):
+    """Ghim cache yt-dlp vào filesDir của app (cạnh cookies.txt) để kết quả giải challenge
+    theo player được giữ lại giữa các lần chạy, không phụ thuộc HOME/XDG của Android."""
+    try:
+        if cookies_file:
+            d = os.path.join(os.path.dirname(cookies_file), 'yt-dlp-cache')
+            os.makedirs(d, exist_ok=True)
+            opts['cache_dir'] = d
+    except Exception:
+        pass
+
+
 def _apply_js_runtime(opts):
     if _JS_RUNTIME_PATH:
         opts['js_runtimes'] = {'quickjs': {'path': _JS_RUNTIME_PATH}}
@@ -257,6 +269,7 @@ def _extract_info_once(url, cookies_file, mode):
     if cookies_file and os.path.exists(cookies_file):
         ydl_opts['cookiefile'] = cookies_file
     _apply_js_runtime(ydl_opts)
+    _apply_cache_dir(ydl_opts, cookies_file)
     if _is_youtube(url):
         args = _youtube_args(mode)
         if args:
@@ -398,6 +411,7 @@ def download(url, options_json):
         for i, mode in enumerate(attempts):
             opts = dict(ydl_opts)
             _apply_js_runtime(opts)
+            _apply_cache_dir(opts, cookies_file)
             if _is_youtube(url):
                 args = _youtube_args(mode)
                 if args:
