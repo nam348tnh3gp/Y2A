@@ -5,6 +5,23 @@ import threading
 import urllib.request
 import re
 import time
+import tempfile
+
+
+def _ensure_tmpdir():
+    """Chaquopy đặt TMPDIR=<cache>/chaquopy/tmp nhưng thư mục này có thể chưa tồn tại
+    → tempfile báo 'No usable temporary directory' và yt-dlp-ejs (QuickJS) không giải được challenge."""
+    for k in ('TMPDIR', 'TEMP', 'TMP'):
+        d = os.environ.get(k)
+        if d:
+            try:
+                os.makedirs(d, exist_ok=True)
+            except Exception:
+                pass
+    tempfile.tempdir = None   # buộc tempfile dò lại
+
+
+_ensure_tmpdir()
 
 # ============================================================
 # Cancel flag — chia sẻ giữa các lần gọi từ Kotlin
@@ -227,6 +244,7 @@ def _apply_cache_dir(opts, cookies_file=""):
 
 
 def _apply_js_runtime(opts):
+    _ensure_tmpdir()
     if _JS_RUNTIME_PATH:
         opts['js_runtimes'] = {'quickjs': {'path': _JS_RUNTIME_PATH}}
 
