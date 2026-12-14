@@ -93,7 +93,7 @@ android {
     }
 
     androidResources {
-        noCompress += listOf("py", "pyc", "so", "zip", "dat")
+        noCompress += listOf("py", "pyc", "zip", "dat")   // KHÔNG để "so": thư viện ffmpeg trong assets cần được nén
     }
 
     lint {
