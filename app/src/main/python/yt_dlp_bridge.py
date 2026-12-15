@@ -28,6 +28,7 @@ _ensure_tmpdir()
 # Cancel flag — chia sẻ giữa các lần gọi từ Kotlin
 # ============================================================
 _cancel_event = threading.Event()
+_downloading = threading.Event()   # chỉ đặt trong download(); cờ hủy cũ không được làm hỏng preview
 
 # Lấy exception class để raise khi user hủy.
 # yt-dlp hiện đại có DownloadCancelled, fallback nếu không có.
@@ -260,17 +261,32 @@ def _patch_ejs():
             try:
                 tf.write(stdin)
                 tf.close()
-                try:
-                    p = subprocess.run([self.runtime_info.path, '--script', tf.name], capture_output=True,
-                                       text=True, timeout=_QJS_TIMEOUT, stdin=subprocess.DEVNULL)
-                except subprocess.TimeoutExpired:
-                    raise JsChallengeProviderError(f'QuickJS chạy quá {_QJS_TIMEOUT}s (timeout)')
-                if p.returncode or p.stderr:
-                    msg = f'Error running QuickJS process (returncode: {p.returncode})'
-                    if p.stderr:
-                        msg = f'{msg}: {p.stderr.strip()}'
+                if _downloading.is_set() and _cancel_event.is_set():
+                    raise JsChallengeProviderError('cancelled by user')
+                proc = subprocess.Popen([self.runtime_info.path, '--script', tf.name],
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        text=True, stdin=subprocess.DEVNULL)
+                deadline = time.monotonic() + _QJS_TIMEOUT
+                while True:
+                    try:
+                        out, err = proc.communicate(timeout=0.2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if _downloading.is_set() and _cancel_event.is_set():
+                            proc.kill()
+                            proc.communicate()
+                            _log_add('info', '[jsc] đã dừng QuickJS (người dùng hủy)')
+                            raise JsChallengeProviderError('cancelled by user')
+                        if time.monotonic() > deadline:
+                            proc.kill()
+                            proc.communicate()
+                            raise JsChallengeProviderError(f'QuickJS chạy quá {_QJS_TIMEOUT}s (timeout)')
+                if proc.returncode or err:
+                    msg = f'Error running QuickJS process (returncode: {proc.returncode})'
+                    if err:
+                        msg = f'{msg}: {err.strip()}'
                     raise JsChallengeProviderError(msg)
-                return p.stdout
+                return out
             finally:
                 pathlib.Path(tf.name).unlink(missing_ok=True)
 
@@ -297,8 +313,10 @@ def _patch_ejs():
                 bad = had_cache and any(getattr(r, 'error', None) for r in results)
                 err = None
             except Exception as e:
+                if _cancel_event.is_set():
+                    raise   # hủy: không xoá cache, không tính lại
                 results, bad, err = [], True, e
-            if bad:
+            if bad and not _cancel_event.is_set():
                 _log_add('warning', f'[jsc] giải challenge lỗi ({err or "kết quả lỗi"}) → xoá cache player, tính lại')
                 _clear(self, requests)
                 results = list(orig(self, requests))
@@ -359,8 +377,9 @@ def _apply_js_runtime(opts):
 # ============================================================
 # YouTube: chọn player client
 # yt-dlp mới cần JS runtime + EJS để giải chữ ký/n-challenge cho client web.
-# Android/Chaquopy không có JS runtime → ưu tiên client KHÔNG cần JS & PO token
-# (android_vr), rồi mới fallback về mặc định của yt-dlp.
+# Đã bỏ client android_vr (cần PO token, hay lỗi cả video/audio và nặng nhất là playlist).
+# Thử client mặc định của yt-dlp trước, lỗi thì lần lượt thử các client khác không cần PO token
+# (theo PO Token Guide của yt-dlp): tv, web_safari (HLS), web_embedded (chỉ video cho phép nhúng).
 # ============================================================
 def _is_youtube(url):
     return 'youtube.com' in url or 'youtu.be' in url
@@ -384,10 +403,17 @@ def _is_playlist_only_url(url):
         return False
 
 
+_YT_FALLBACK_CLIENTS = ['tv', 'web_safari', 'web_embedded']
+
+
 def _youtube_args(mode):
-    if mode == 'vr':
-        return {'youtube': {'player_client': ['android_vr']}}
-    return None   # mặc định của bản yt-dlp đang cài
+    if mode == 'default':
+        return None   # mặc định của bản yt-dlp đang cài
+    return {'youtube': {'player_client': [mode]}}
+
+
+def _client_modes(url):
+    return ['default'] + _YT_FALLBACK_CLIENTS if _is_youtube(url) else ['default']
 
 
 _info_cache = {}          # url -> (timestamp, json_str)
@@ -398,7 +424,7 @@ def _empty_info():
     return json.dumps({'title': '', 'uploader': '', 'duration': 0, 'thumbnail': ''})
 
 
-def _extract_info_once(url, cookies_file, mode):
+def _extract_info_once(url, cookies_file, mode='default'):
     ydl_opts = {
         'logger': _YdlLogger(),
         'quiet': False,
@@ -434,8 +460,7 @@ def _extract_info_once(url, cookies_file, mode):
 
 def get_info(url, cookies_file=""):
     """
-    Preview. YouTube: thử android_vr (1 request, không cần JS) rồi mới fallback mặc định.
-    Cache theo URL.
+    Preview: client mặc định trước, lỗi thì thử các client dự phòng. Cache theo URL.
     """
     now = time.time()
     hit = _info_cache.get(url)
@@ -443,14 +468,13 @@ def get_info(url, cookies_file=""):
         return hit[1]
 
     _log_add('info', f'[fetch] {url}')
-    modes = ['vr', 'default'] if _is_youtube(url) else ['default']
-    for mode in modes:
+    for mode in _client_modes(url):
         try:
             result = _extract_info_once(url, cookies_file, mode)
             _info_cache[url] = (time.time(), result)
             return result
         except Exception as e:
-            _log_add('error', f'[fetch] {e}')
+            _log_add('error', f'[fetch] ({mode}) {e}')
     return _empty_info()
 
 
@@ -471,6 +495,7 @@ def download(url, options_json):
     global current_progress
     current_progress = DownloadProgress()
     _cancel_event.clear()
+    _downloading.set()
     _log_clear()
     _log_add('info', f'$ yt-dlp {url}')
     _log_add('info', f'[js] runtime: {_JS_INFO or "chưa khởi tạo"}')
@@ -554,21 +579,12 @@ def download(url, options_json):
         if _is_youtube(url):
             # Ưu tiên độ phân giải rồi bitrate rồi codec hiện đại
             ydl_opts['format_sort'] = ['res', 'br', 'vcodec']
-            # Lần 1: android_vr (không cần JS/PO token; client này không hỗ trợ cookies
-            # nên bỏ cookies ở lần này). Lần 2: mặc định của yt-dlp + cookies.
-            # Có JS runtime → client mặc định đầy đủ format nhất, thử trước; android_vr làm dự phòng.
-            # Playlist: ưu tiên android_vr (không cần giải JS challenge) vì mỗi video phải giải lại
-            # ~1 phút trên QuickJS; lỗi/thiếu format thì mới quay về client mặc định.
-            if options.get('playlist', False):
-                attempts = ['vr', 'default']
-            else:
-                attempts = ['default', 'vr'] if _JS_RUNTIME_PATH else ['vr', 'default']
-        else:
-            attempts = ['default']
 
         first_err = None
         last_err = None
-        for i, mode in enumerate(attempts):
+        for i, mode in enumerate(_client_modes(url)):
+            if _cancel_event.is_set():
+                raise _CancelExc('cancelled by user')
             opts = dict(ydl_opts)
             _apply_js_runtime(opts)
             _apply_cache_dir(opts, cookies_file)
@@ -576,11 +592,9 @@ def download(url, options_json):
                 args = _youtube_args(mode)
                 if args:
                     opts['extractor_args'] = args
-                if mode == 'vr':
-                    opts.pop('cookiefile', None)
             try:
                 if i > 0:
-                    _log_add('info', '[retry] thử lại với client khác…')
+                    _log_add('info', f'[retry] thử lại với client {mode}…')
                     current_progress.status = "idle"
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     ydl.download([url])
@@ -596,7 +610,7 @@ def download(url, options_json):
                 if 'ffmpeg' in str(e).lower():
                     break
         if last_err is not None:
-            # Báo lỗi của lần thử đầu (client chính) — thường rõ nguyên nhân hơn lần dự phòng
+            # Báo lỗi của lần thử đầu (client mặc định) — thường rõ nguyên nhân hơn các lần dự phòng
             raise first_err or last_err
 
         # Trường hợp yt-dlp nuốt exception và không raise khi bị hủy
@@ -622,3 +636,5 @@ def download(url, options_json):
         current_progress.error = str(e)
         current_progress.status = "error"
         return json.dumps({'success': False, 'error': str(e)})
+    finally:
+        _downloading.clear()
