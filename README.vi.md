@@ -87,7 +87,7 @@ Build cục bộ cần JDK 17, Python 3.12 trở xuống (Chaquopy 15 yêu cầu
 - Muốn APK nhỏ hơn nhiều phải tự build FFmpeg gọn, ít codec.
 
 ### Chi tiết cần biết
-- **Thứ tự client (YouTube).** Thử client mặc định của yt-dlp trước, `android_vr` làm dự phòng. Với playlist thì đảo ngược, vì `android_vr` không cần giải challenge JS.
+- **Thứ tự client (YouTube).** Thử client mặc định của yt-dlp trước, rồi đến `tv`, `web_safari`, `web_embedded` làm dự phòng (đều không cần PO token). Đã bỏ `android_vr` vì cần PO token và gây lỗi cho video/âm thanh, nặng nhất là playlist.
 - **Cache challenge.** yt-dlp mặc định tắt cache player đã tiền xử lý (`_ENABLE_PREPROCESSED_PLAYER_CACHE`). Bridge bật nó và lưu ở `filesDir/yt-dlp-cache` (tham số của yt-dlp là `cachedir`, không phải `cache_dir`). Chỉ giữ 2 player mới nhất. Dòng log `[cache] … player đã tiền xử lý: N file` cho biết cache có hoạt động không.
 - **Timeout QuickJS.** Bridge chạy QuickJS với timeout 180 giây, bản gốc của yt-dlp không có. Nếu giải lỗi, hết giờ, hoặc trả kết quả lỗi khi đang dùng player đã cache thì bridge xóa cache player đó và giải lại một lần, đồng thời ghi cảnh báo `[jsc] …` vào log.
 - **Thư mục tạm.** Chaquopy đặt `TMPDIR` vào một thư mục có thể chưa tồn tại. Bridge tạo nó trước khi chạy yt-dlp. Thiếu thì QuickJS báo `No usable temporary directory`.
