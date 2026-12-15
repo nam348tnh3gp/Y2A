@@ -87,7 +87,7 @@ Local build needs JDK 17, Python 3.12 or older (required by Chaquopy 15), the An
 - A much smaller APK needs a custom FFmpeg build with fewer codecs.
 
 ### Internals worth knowing
-- **Client order (YouTube).** The default yt-dlp client is tried first and `android_vr` is the fallback. For playlists the order is reversed, because `android_vr` needs no JS challenge.
+- **Client order (YouTube).** The default yt-dlp client is tried first, then `tv`, `web_safari` and `web_embedded` as fallbacks (none need a PO token). `android_vr` was removed because it needs a PO token and broke video/audio and especially playlists.
 - **Challenge cache.** yt-dlp disables its preprocessed-player cache by default (`_ENABLE_PREPROCESSED_PLAYER_CACHE`). The bridge enables it and stores it in `filesDir/yt-dlp-cache` (the yt-dlp option is `cachedir`, not `cache_dir`). Only the two newest players are kept. The log line `[cache] … player đã tiền xử lý: N file` shows whether it works.
 - **QuickJS timeout.** The bridge runs QuickJS with a 180 s timeout, which upstream does not have. If solving fails, times out or returns errors while a cached player is used, it deletes that player's cache and solves again once. A `[jsc] …` warning is logged.
 - **Temp directory.** Chaquopy points `TMPDIR` at a directory that may not exist. The bridge creates it before yt-dlp runs. Without it QuickJS fails with `No usable temporary directory`.
