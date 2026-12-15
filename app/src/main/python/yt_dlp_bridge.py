@@ -6,6 +6,7 @@ import urllib.request
 import re
 import time
 import tempfile
+import urllib.parse
 
 
 def _ensure_tmpdir():
@@ -237,6 +238,78 @@ def set_js_runtime(path="", _unused="{}"):
     return json.dumps({'ok': False, 'info': _JS_INFO})
 
 
+_ejs_patched = False
+_QJS_TIMEOUT = 180   # giây; yt-dlp gốc KHÔNG đặt timeout cho QuickJS (có thể treo vô hạn)
+
+
+def _patch_ejs():
+    """1) QuickJS có timeout. 2) Giải challenge lỗi/timeout hoặc cho kết quả lỗi khi dùng player
+    đã cache → xoá cache player đó rồi tính lại từ đầu (1 lần)."""
+    global _ejs_patched
+    if _ejs_patched:
+        return
+    try:
+        import subprocess
+        import pathlib
+        from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
+        from yt_dlp.extractor.youtube.jsc._builtin.quickjs import QuickJSJCP
+        from yt_dlp.extractor.youtube.jsc.provider import JsChallengeProviderError
+
+        def run_with_timeout(self, stdin, /):
+            tf = tempfile.NamedTemporaryFile(mode='w', suffix='.js', delete=False, encoding='utf-8')
+            try:
+                tf.write(stdin)
+                tf.close()
+                try:
+                    p = subprocess.run([self.runtime_info.path, '--script', tf.name], capture_output=True,
+                                       text=True, timeout=_QJS_TIMEOUT, stdin=subprocess.DEVNULL)
+                except subprocess.TimeoutExpired:
+                    raise JsChallengeProviderError(f'QuickJS chạy quá {_QJS_TIMEOUT}s (timeout)')
+                if p.returncode or p.stderr:
+                    msg = f'Error running QuickJS process (returncode: {p.returncode})'
+                    if p.stderr:
+                        msg = f'{msg}: {p.stderr.strip()}'
+                    raise JsChallengeProviderError(msg)
+                return p.stdout
+            finally:
+                pathlib.Path(tf.name).unlink(missing_ok=True)
+
+        QuickJSJCP._run_js_runtime = run_with_timeout
+
+        orig = EJSBaseJCP._real_bulk_solve
+
+        def _clear(self, requests):
+            n = 0
+            for url in {r.input.player_url for r in requests}:
+                try:
+                    os.remove(self.ie.cache._get_cache_fn(self._CACHE_SECTION, f'player:{url}', 'json'))
+                    n += 1
+                except OSError:
+                    pass
+            return n
+
+        def solve(self, requests):
+            had_cache = False
+            try:
+                had_cache = any(os.path.exists(self.ie.cache._get_cache_fn(
+                    self._CACHE_SECTION, f'player:{r.input.player_url}', 'json')) for r in requests)
+                results = list(orig(self, requests))
+                bad = had_cache and any(getattr(r, 'error', None) for r in results)
+                err = None
+            except Exception as e:
+                results, bad, err = [], True, e
+            if bad:
+                _log_add('warning', f'[jsc] giải challenge lỗi ({err or "kết quả lỗi"}) → xoá cache player, tính lại')
+                _clear(self, requests)
+                results = list(orig(self, requests))
+            yield from results
+
+        EJSBaseJCP._real_bulk_solve = solve
+        _ejs_patched = True
+    except Exception as e:
+        _log_add('warning', f'[jsc] không patch được timeout/retry: {e}')
+
+
 def _enable_player_cache():
     """yt-dlp mặc định TẮT cache player đã tiền xử lý của EJS (_ENABLE_PREPROCESSED_PLAYER_CACHE=False)
     nên mỗi lần giải challenge QuickJS phải parse lại cả base.js (~1 phút). Bật lên; vì yt-dlp
@@ -244,6 +317,7 @@ def _enable_player_cache():
     try:
         from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
         EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE = True
+        _patch_ejs()
     except Exception:
         pass
 
@@ -290,6 +364,24 @@ def _apply_js_runtime(opts):
 # ============================================================
 def _is_youtube(url):
     return 'youtube.com' in url or 'youtu.be' in url
+
+
+def _is_playlist_only_url(url):
+    """Link playlist thuần (youtube.com/playlist?list=… hoặc watch không có v=): không có video cụ thể,
+    nên `noplaylist` của yt-dlp không có tác dụng và nó sẽ tải TOÀN BỘ playlist."""
+    try:
+        u = urllib.parse.urlparse(url)
+        q = urllib.parse.parse_qs(u.query)
+        host = u.netloc.lower()
+        if 'list' not in q or 'youtu.be' in host:
+            return False
+        if u.path.startswith('/watch') and q.get('v'):
+            return False
+        if u.path.startswith(('/shorts/', '/live/', '/embed/')):
+            return False
+        return True
+    except Exception:
+        return False
 
 
 def _youtube_args(mode):
@@ -412,10 +504,13 @@ def download(url, options_json):
             ydl_opts['cookiefile'] = cookies_file
 
         if options.get('playlist', False):
-            ydl_opts['yes_playlist'] = True
+            ydl_opts['noplaylist'] = False   # (yt-dlp không có tham số 'yes_playlist')
             ydl_opts['ignoreerrors'] = True
         else:
             ydl_opts['noplaylist'] = True
+            # Không tích "playlist" mà dán link playlist thuần → chỉ tải video đầu tiên, không phải cả playlist
+            if _is_playlist_only_url(url):
+                ydl_opts['playlist_items'] = '1'
 
         if options.get('audio_only', False):
             # ================= AUDIO MODE =================
