@@ -406,6 +406,47 @@ def _is_playlist_only_url(url):
 _YT_FALLBACK_CLIENTS = ['tv', 'web_safari', 'web_embedded']
 
 
+class _AudioToWebmPP(yt_dlp.postprocessor.FFmpegPostProcessor):
+    """Đưa âm thanh về .webm (Opus). Đã là webm → giữ nguyên; client không trả stream webm
+    (vd chỉ có m4a) → FFmpeg chuyển sang webm theo bitrate đã chọn."""
+
+    def __init__(self, downloader=None, bitrate='128'):
+        super().__init__(downloader)
+        self._bitrate = str(bitrate)
+
+    def run(self, info):
+        path = info['filepath']
+        if info.get('ext') == 'webm':
+            self.to_screen(f'Not converting audio {path}; file is already webm')
+            return [], info
+        self.check_version()
+        out = os.path.splitext(path)[0] + '.webm'
+        self.to_screen(f'Converting audio to webm; Destination: {out}')
+        self.run_ffmpeg(path, out, ['-vn', '-b:a', f'{self._bitrate}k'])
+        info['filepath'] = out
+        info['ext'] = 'webm'
+        return [path], info
+
+
+def _audio_plan(fmt):
+    """(format selector, codec cho FFmpegExtractAudio hoặc None) cho định dạng âm thanh người dùng chọn.
+    Định dạng YouTube có sẵn (m4a = AAC, webm/opus = Opus) → lấy đúng stream đó, không encode lại.
+    Định dạng không có sẵn (ogg, mp3, flac, wav…) → tải stream tốt nhất rồi FFmpeg chuyển đổi.
+    Lưu ý: yt-dlp không có codec 'ogg' (KeyError) mà gọi là 'vorbis'; 'webm' cũng không phải codec."""
+    fmt = (fmt or 'mp3').lower()
+    if fmt == 'm4a':
+        return 'bestaudio[ext=m4a]/bestaudio/best', 'm4a'
+    if fmt == 'aac':
+        return 'bestaudio[ext=m4a]/bestaudio/best', 'aac'
+    if fmt == 'opus':
+        return 'bestaudio[acodec=opus]/bestaudio/best', 'opus'
+    if fmt == 'webm':
+        return 'bestaudio[ext=webm]/bestaudio/best', None   # webm có sẵn thì giữ; không có → _AudioToWebmPP
+    if fmt in ('ogg', 'vorbis'):
+        return 'bestaudio/best', 'vorbis'
+    return 'bestaudio/best', fmt
+
+
 def _youtube_args(mode):
     if mode == 'default':
         return None   # mặc định của bản yt-dlp đang cài
@@ -537,13 +578,20 @@ def download(url, options_json):
             if _is_playlist_only_url(url):
                 ydl_opts['playlist_items'] = '1'
 
+        audio_to_webm = False
         if options.get('audio_only', False):
             # ================= AUDIO MODE =================
-            ydl_opts['postprocessors'] = [{
-                'key': 'FFmpegExtractAudio',
-                'preferredcodec': options.get('audio_format', 'mp3'),
-                'preferredquality': options.get('audio_bitrate', '128'),
-            }]
+            a_fmt = options.get('audio_format', 'mp3')
+            a_sel, a_codec = _audio_plan(a_fmt)
+            ydl_opts['format'] = a_sel
+            if a_codec:
+                ydl_opts['postprocessors'] = [{
+                    'key': 'FFmpegExtractAudio',
+                    'preferredcodec': a_codec,
+                    'preferredquality': options.get('audio_bitrate', '128'),
+                }]
+            audio_to_webm = str(a_fmt).lower() == 'webm'
+            _log_add('info', f'[audio] {a_fmt}: ưu tiên stream có sẵn, khác định dạng thì FFmpeg chuyển đổi')
         else:
             # ================= VIDEO MODE =================
             vf = options.get('video_format', 'mp4').lower()
@@ -597,6 +645,9 @@ def download(url, options_json):
                     _log_add('info', f'[retry] thử lại với client {mode}…')
                     current_progress.status = "idle"
                 with yt_dlp.YoutubeDL(opts) as ydl:
+                    if audio_to_webm:
+                        ydl.add_post_processor(
+                            _AudioToWebmPP(ydl, options.get('audio_bitrate', '128')), when='post_process')
                     ydl.download([url])
                 last_err = None
                 break
@@ -606,8 +657,9 @@ def download(url, options_json):
                 last_err = e
                 if first_err is None:
                     first_err = e
-                # Lỗi không liên quan tới client (thiếu ffmpeg…) thì đổi client cũng vô ích
-                if 'ffmpeg' in str(e).lower():
+                # Chỉ đổi client khi lỗi do lấy/tải format (DownloadError). Lỗi hậu xử lý (convert,
+                # ffmpeg…) xảy ra SAU khi đã tải xong → đổi client chỉ tải lại vô ích.
+                if not isinstance(e, yt_dlp.utils.DownloadError):
                     break
         if last_err is not None:
             # Báo lỗi của lần thử đầu (client mặc định) — thường rõ nguyên nhân hơn các lần dự phòng
