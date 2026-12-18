@@ -1,3 +1,57 @@
+import os
+import sys
+import traceback
+
+# ============================================================
+# curl_cffi (impersonation cho TikTok…) — PHẢI import TRƯỚC `import yt_dlp`:
+# yt_dlp.dependencies chỉ thử import 1 lần lúc nạp; lỗi thì coi như "curl_cffi is not installed".
+# curl_cffi/__version__.py gọi importlib.metadata.metadata("curl_cffi") lúc import; nếu dist-info không
+# đọc được trên Chaquopy → PackageNotFoundError (là ImportError) → cả gói bị coi là chưa cài.
+# ============================================================
+_CURL_CFFI_FALLBACK_VERSION = '0.17.1'   # giữ khớp với app/build.gradle.kts
+_CURL_CFFI_ERR = None
+
+
+def _prepare_curl_cffi():
+    global _CURL_CFFI_ERR
+    try:
+        import importlib.metadata as md
+        _orig_version, _orig_metadata = md.version, md.metadata
+
+        def _is_cc(name):
+            return str(name).lower().replace('-', '_') == 'curl_cffi'
+
+        def version(name):
+            try:
+                return _orig_version(name)
+            except md.PackageNotFoundError:
+                if _is_cc(name):
+                    return _CURL_CFFI_FALLBACK_VERSION
+                raise
+
+        def metadata(name):
+            try:
+                return _orig_metadata(name)
+            except md.PackageNotFoundError:
+                if _is_cc(name):
+                    return {'Summary': 'libcurl ffi bindings for Python, with impersonation support',
+                            'Name': 'curl_cffi', 'Version': _CURL_CFFI_FALLBACK_VERSION}
+                raise
+
+        md.version, md.metadata = version, metadata
+    except Exception:
+        pass
+    try:
+        import curl_cffi  # noqa: F401
+    except BaseException:
+        tb = traceback.format_exc().strip().splitlines()
+        _CURL_CFFI_ERR = ' | '.join(l.strip() for l in tb[-4:])
+        for m in [m for m in sys.modules if m == 'curl_cffi' or m.startswith('curl_cffi.')]:
+            del sys.modules[m]
+
+
+_prepare_curl_cffi()
+
 import yt_dlp
 import os
 import json
@@ -429,13 +483,14 @@ class _AudioToWebmPP(yt_dlp.postprocessor.FFmpegPostProcessor):
 
 
 def _impersonation_status():
-    """curl_cffi có dùng được với yt-dlp không (để biết cảnh báo 'no impersonate target' có hết chưa)."""
+    """curl_cffi có dùng được với yt-dlp không. Khi tắt, in lỗi import THẬT (không chỉ 'not installed')."""
     try:
         import yt_dlp.networking._curlcffi  # noqa: F401  (ImportError nếu thiếu / bản không được hỗ trợ)
         from yt_dlp.dependencies import curl_cffi
         return f'curl_cffi {curl_cffi.__version__} (bật)'
     except Exception as e:
-        return f'tắt ({e})'
+        real = f' | lỗi import: {_CURL_CFFI_ERR}' if _CURL_CFFI_ERR else ''
+        return f'tắt ({e}){real}'
 
 
 def _audio_plan(fmt):

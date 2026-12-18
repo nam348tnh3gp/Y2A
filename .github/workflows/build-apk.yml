@@ -85,6 +85,11 @@ jobs:
           sudo apt-get install -y -qq ninja-build >/dev/null || true
           bash scripts/build-quickjs.sh
 
+      # curl_cffi (impersonation cho TikTok…): lấy thư viện phụ thuộc trong wheel Android (libc++_shared-<hash>.so)
+      # đặt vào jniLibs. Chaquopy không giải nén thư mục curl_cffi.libs/ nên nếu thiếu thì import lỗi.
+      - name: Bundle curl_cffi native dependencies
+        run: bash scripts/fetch-curl-cffi-libs.sh
+
       # Setup release keystore (ký chuẩn, cố định để cập nhật được)
       - name: Setup release keystore
         run: |

@@ -66,6 +66,7 @@ Chỉ tải nội dung bạn có quyền tải và tuân thủ điều khoản c
 | Chạy yt-dlp | [Chaquopy](https://chaquo.com/chaquopy/) 17.2.0, Python 3.13. `yt-dlp`, `yt-dlp-ejs`, `certifi`, `cffi` và `curl_cffi` (giả lập trình duyệt) được cài bằng pip lúc build, dùng `--no-deps` vì `curl_cffi` đòi `cffi` mới hơn bản có trong kho Chaquopy. |
 | Kotlin ↔ Python | `app/src/main/python/yt_dlp_bridge.py` nhận options dạng JSON, trả tiến độ và log. |
 | FFmpeg | Binary arm64 của Termux cùng mọi thư viện phụ thuộc, tải lúc build bằng `scripts/fetch-termux-ffmpeg.sh`, chạy qua JNI (`app/src/main/cpp`). |
+| Impersonation | `curl_cffi` (wheel Android từ PyPI). Thư viện phụ thuộc libc++ được đặt vào `jniLibs` bằng `scripts/fetch-curl-cffi-libs.sh`; bridge import nó trước yt-dlp và ghi lỗi import thật vào log nếu thất bại. Dùng cho TikTok. |
 | JS runtime | quickjs-ng (mặc định v0.18.0), build bằng `scripts/build-quickjs.sh`, đóng gói thành `libqjs.so`. |
 | Cập nhật | `UpdateChecker.kt` đọc `docs/update.json` (GitHub Pages) hoặc GitHub Releases. |
 

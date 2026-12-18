@@ -66,6 +66,7 @@ Only download content you have the right to download, and follow each platform's
 | yt-dlp host | [Chaquopy](https://chaquo.com/chaquopy/) 17.2.0, Python 3.13. `yt-dlp`, `yt-dlp-ejs`, `certifi`, `cffi` and `curl_cffi` (browser impersonation) are installed with pip at build time, with `--no-deps` because `curl_cffi` asks for a newer `cffi` than the Chaquopy repo has. |
 | Kotlin ↔ Python | `app/src/main/python/yt_dlp_bridge.py` receives an options JSON and returns progress and log lines. |
 | FFmpeg | Termux arm64 binary and every library it needs, fetched at build time by `scripts/fetch-termux-ffmpeg.sh`, run through JNI (`app/src/main/cpp`). |
+| Impersonation | `curl_cffi` (Android wheel from PyPI). Its libc++ dependency is placed in `jniLibs` by `scripts/fetch-curl-cffi-libs.sh`; the bridge imports it before yt-dlp and logs the real import error if it fails. Used for TikTok. |
 | JS runtime | quickjs-ng (default v0.18.0), built by `scripts/build-quickjs.sh` and shipped as `libqjs.so`. |
 | Updates | `UpdateChecker.kt` reads `docs/update.json` (GitHub Pages) or GitHub Releases. |
 
