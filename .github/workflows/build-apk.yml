@@ -27,19 +27,18 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      # FIX: Chaquopy 15.0.1 dùng `python3` trên PATH làm build Python và chỉ hỗ trợ 3.8–3.12.
-      # ubuntu-latest hiện có python3 = 3.14 → pip của Chaquopy import `cgi` (đã bị xoá từ 3.13)
-      # → "ModuleNotFoundError: No module named 'cgi'". Ghim 3.12 để tránh.
-      - name: Setup build Python 3.12 (cho Chaquopy)
+      # Chaquopy 17+: build Python PHẢI cùng major.minor với Python của app (3.13).
+      # ubuntu-latest có thể có python3 khác (vd 3.14) → ghim 3.13.
+      - name: Setup build Python 3.13 (cho Chaquopy)
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.13"
 
       - name: Check build Python
         run: |
           which python3
           python3 --version
-          python3 -c "import sys; assert sys.version_info[:2] <= (3, 12), 'Chaquopy 15 cần build Python <= 3.12'"
+          python3 -c "import sys; assert sys.version_info[:2] == (3, 13), 'Chaquopy 17 cần build Python == 3.13 (cùng bản với app)'"
 
       - uses: android-actions/setup-android@v4
 

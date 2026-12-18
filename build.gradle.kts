@@ -3,5 +3,5 @@ plugins {
     id("org.jetbrains.kotlin.android") version "2.0.20" apply false
     id("org.jetbrains.kotlin.plugin.compose") version "2.0.20" apply false
     // Thêm plugin Chaquopy
-    id("com.chaquo.python") version "15.0.1" apply false
+    id("com.chaquo.python") version "17.2.0" apply false
 }

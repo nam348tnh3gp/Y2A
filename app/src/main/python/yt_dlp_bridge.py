@@ -428,6 +428,16 @@ class _AudioToWebmPP(yt_dlp.postprocessor.FFmpegPostProcessor):
         return [path], info
 
 
+def _impersonation_status():
+    """curl_cffi có dùng được với yt-dlp không (để biết cảnh báo 'no impersonate target' có hết chưa)."""
+    try:
+        import yt_dlp.networking._curlcffi  # noqa: F401  (ImportError nếu thiếu / bản không được hỗ trợ)
+        from yt_dlp.dependencies import curl_cffi
+        return f'curl_cffi {curl_cffi.__version__} (bật)'
+    except Exception as e:
+        return f'tắt ({e})'
+
+
 def _audio_plan(fmt):
     """(format selector, codec cho FFmpegExtractAudio hoặc None) cho định dạng âm thanh người dùng chọn.
     Định dạng YouTube có sẵn (m4a = AAC, webm/opus = Opus) → lấy đúng stream đó, không encode lại.
@@ -540,6 +550,7 @@ def download(url, options_json):
     _log_clear()
     _log_add('info', f'$ yt-dlp {url}')
     _log_add('info', f'[js] runtime: {_JS_INFO or "chưa khởi tạo"}')
+    _log_add('info', f'[net] impersonation: {_impersonation_status()}')
 
     try:
         ydl_opts = {

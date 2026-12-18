@@ -63,7 +63,7 @@ Chỉ tải nội dung bạn có quyền tải và tuân thủ điều khoản c
 | Thành phần | Công nghệ |
 |---|---|
 | Giao diện | Kotlin, Jetpack Compose (Material 3) |
-| Chạy yt-dlp | [Chaquopy](https://chaquo.com/chaquopy/) 15.0.1, Python 3.11. `yt-dlp`, `yt-dlp-ejs`, `certifi` được cài bằng pip lúc build. |
+| Chạy yt-dlp | [Chaquopy](https://chaquo.com/chaquopy/) 17.2.0, Python 3.13. `yt-dlp`, `yt-dlp-ejs`, `certifi`, `cffi` và `curl_cffi` (giả lập trình duyệt) được cài bằng pip lúc build, dùng `--no-deps` vì `curl_cffi` đòi `cffi` mới hơn bản có trong kho Chaquopy. |
 | Kotlin ↔ Python | `app/src/main/python/yt_dlp_bridge.py` nhận options dạng JSON, trả tiến độ và log. |
 | FFmpeg | Binary arm64 của Termux cùng mọi thư viện phụ thuộc, tải lúc build bằng `scripts/fetch-termux-ffmpeg.sh`, chạy qua JNI (`app/src/main/cpp`). |
 | JS runtime | quickjs-ng (mặc định v0.18.0), build bằng `scripts/build-quickjs.sh`, đóng gói thành `libqjs.so`. |
@@ -79,7 +79,7 @@ Workflow **Build APK** (`.github/workflows/build-apk.yml`, chạy thủ công b�
 4. Ký bằng `release.keystore`, rồi chạy `gradle :app:assembleRelease`.
 5. Tạo GitHub Release `v<versionCode>` và cập nhật `docs/update.json`.
 
-Build cục bộ cần JDK 17, Python 3.12 trở xuống (Chaquopy 15 yêu cầu), Android SDK và NDK. Chạy hai script trên rồi `gradle :app:assembleRelease`.
+Build cục bộ cần JDK 17, Python 3.13 (Chaquopy 17 yêu cầu build Python trùng bản với app), Android SDK và NDK. Chạy hai script trên rồi `gradle :app:assembleRelease`.
 
 ### Dung lượng APK
 - Thư viện FFmpeg khoảng 95 MB chưa nén, nằm trong `assets/ffmpeg/lib`. Không đưa `so` vào `noCompress` trong `app/build.gradle.kts`, nếu không chúng bị lưu không nén.

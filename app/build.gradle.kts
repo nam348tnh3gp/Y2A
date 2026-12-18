@@ -103,11 +103,17 @@ android {
 
     chaquopy {
         defaultConfig {
-            version = "3.11"
+            version = "3.13"
             pip {
+                // --no-deps: curl_cffi 0.17 khai báo cffi>=2.1.1 nhưng cffi chưa có wheel Android 2.x
+                // (kho Chaquopy chỉ tới 1.17.1; thử trên Linux: curl_cffi 0.17.1 import được với cffi 1.17.1).
+                // Vì vậy phải liệt kê ĐỦ mọi gói cần dùng ở dưới.
+                options("--no-deps")
                 install("yt-dlp")
                 install("yt-dlp-ejs")   // bộ giải challenge YouTube (chạy bằng QuickJS)
                 install("certifi")
+                install("cffi==1.17.1")         // wheel cp313 arm64 có trong kho Chaquopy
+                install("curl_cffi==0.17.1")    // wheel Android cp313 của PyPI: impersonation (TikTok…)
             }
         }
     }

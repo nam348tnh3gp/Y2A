@@ -63,7 +63,7 @@ Only download content you have the right to download, and follow each platform's
 | Part | Technology |
 |---|---|
 | UI | Kotlin, Jetpack Compose (Material 3) |
-| yt-dlp host | [Chaquopy](https://chaquo.com/chaquopy/) 15.0.1, Python 3.11. `yt-dlp`, `yt-dlp-ejs` and `certifi` are installed with pip at build time. |
+| yt-dlp host | [Chaquopy](https://chaquo.com/chaquopy/) 17.2.0, Python 3.13. `yt-dlp`, `yt-dlp-ejs`, `certifi`, `cffi` and `curl_cffi` (browser impersonation) are installed with pip at build time, with `--no-deps` because `curl_cffi` asks for a newer `cffi` than the Chaquopy repo has. |
 | Kotlin ↔ Python | `app/src/main/python/yt_dlp_bridge.py` receives an options JSON and returns progress and log lines. |
 | FFmpeg | Termux arm64 binary and every library it needs, fetched at build time by `scripts/fetch-termux-ffmpeg.sh`, run through JNI (`app/src/main/cpp`). |
 | JS runtime | quickjs-ng (default v0.18.0), built by `scripts/build-quickjs.sh` and shipped as `libqjs.so`. |
@@ -79,7 +79,7 @@ The **Build APK** workflow (`.github/workflows/build-apk.yml`, manual `workflow_
 4. Signs with `release.keystore`, then runs `gradle :app:assembleRelease`.
 5. Publishes a GitHub Release `v<versionCode>` and updates `docs/update.json`.
 
-Local build needs JDK 17, Python 3.12 or older (required by Chaquopy 15), the Android SDK and the NDK. Run the two scripts, then `gradle :app:assembleRelease`.
+Local build needs JDK 17, Python 3.13 (Chaquopy 17 needs the build Python to match the app's), the Android SDK and the NDK. Run the two scripts, then `gradle :app:assembleRelease`.
 
 ### APK size
 - FFmpeg libraries are about 95 MB uncompressed and live in `assets/ffmpeg/lib`. Keep `so` out of `noCompress` in `app/build.gradle.kts`, otherwise they are stored uncompressed.
