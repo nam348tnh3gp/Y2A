@@ -112,6 +112,7 @@ android {
                 install("yt-dlp")
                 install("yt-dlp-ejs")   // bộ giải challenge YouTube (chạy bằng QuickJS)
                 install("certifi")
+                install("chaquopy-libffi")      // cung cấp libffi.so cho _cffi_backend (do --no-deps nên phải thêm tay)
                 install("cffi==1.17.1")         // wheel cp313 arm64 có trong kho Chaquopy
                 install("curl_cffi==0.17.1")    // wheel Android cp313 của PyPI: impersonation (TikTok…)
             }
